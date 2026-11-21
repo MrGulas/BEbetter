@@ -1,0 +1,20 @@
+{
+  "name": "BEbetter — Personal Life OS",
+  "short_name": "BEbetter",
+  "description": "Gallery-minimalist personal operating system with offline-first Cloudflare D1 and AI Sheets sync.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF9F6",
+  "theme_color": "#FAF9F6",
+  "categories": ["productivity", "lifestyle", "health"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

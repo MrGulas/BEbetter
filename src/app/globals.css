@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #FAF9F6;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F2F0EB;
+  --text-primary: #141413;
+  --text-secondary: #5C5B57;
+  --text-muted: #8E8D87;
+  --accent: #E05A2B;
+  --accent-fg: #FFFFFF;
+  --hairline: rgba(20, 20, 19, 0.07);
+}
+
+.dark {
+  --bg-canvas: #111111;
+  --bg-surface: #1A1A1A;
+  --bg-subtle: #242423;
+  --text-primary: #F4F4F2;
+  --text-secondary: #A3A39E;
+  --text-muted: #6E6E6A;
+  --accent: #F06838;
+  --accent-fg: #111111;
+  --hairline: rgba(244, 244, 242, 0.08);
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
+    overflow-x: hidden;
+  }
+
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Subtle custom scrollbars for desktop gallery feel */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hairline);
+  border-radius: 9999px;
+}
