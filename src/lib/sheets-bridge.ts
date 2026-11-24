@@ -26,6 +26,9 @@ export function scheduleGoogleSheetsMirror(params: {
   id: string;
   data?: Record<string, unknown>;
 }): void {
+  if (params.table === 'ui_settings') {
+    return;
+  }
   const webhookUrl = getServerEnv('GOOGLE_SHEETS_WEBHOOK_URL');
   if (!webhookUrl) {
     return;
@@ -52,6 +55,36 @@ export function scheduleGoogleSheetsMirror(params: {
       const body = await res.text().catch(() => '');
       console.warn(`[sheets-mirror] ${params.action} ${params.table} returned ${res.status}: ${body.slice(0, 200)}`);
     }
+  });
+
+  runBackground(task);
+}
+
+/**
+ * Renames a trip's dedicated Google Drive subfolder asynchronously when the trip title changes.
+ * Never renames the shared root folder (NEXT_PUBLIC_DRIVE_FOLDER_ID).
+ */
+export function scheduleDriveFolderRename(folderId: string | null | undefined, newName: string): void {
+  const cleanFolderId = String(folderId ?? '').trim();
+  const cleanName = newName.trim();
+  const rootFolderId = (getServerEnv('NEXT_PUBLIC_DRIVE_FOLDER_ID') || '').trim();
+  const webhookUrl = getServerEnv('GOOGLE_SHEETS_WEBHOOK_URL');
+
+  if (!webhookUrl || !cleanFolderId || !cleanName || cleanFolderId === rootFolderId) {
+    return;
+  }
+
+  const task = fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    redirect: 'follow',
+    body: JSON.stringify({
+      action: 'rename_drive_folder',
+      folder_id: cleanFolderId,
+      new_name: cleanName,
+    }),
+  }).catch((err) => {
+    console.warn('[drive-folder-rename] Failed:', err);
   });
 
   runBackground(task);

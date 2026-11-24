@@ -1,9 +1,10 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Delete, Lock } from 'lucide-react';
+import { Delete } from 'lucide-react';
 import { haptic } from '@/lib/haptics';
 import { springSnappy } from '@/lib/motion';
 
@@ -26,7 +27,11 @@ export function usePinAuth() {
 
 function isPublicRoute(pathname: string | null): boolean {
   if (!pathname) return false;
-  return pathname.startsWith('/trip/');
+  return (
+    pathname.startsWith('/trip/') ||
+    pathname === '/kinomatch' ||
+    pathname.startsWith('/kinomatch/')
+  );
 }
 
 export function PinGuard({ children }: { children: React.ReactNode }) {
@@ -47,6 +52,11 @@ export function PinGuard({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
+      // Allow guests joining a Kino-Match watch room via ?room=XXXX without owner PIN
+      if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('room')) {
+        setUnlocked(true);
+        return;
+      }
       const saved = localStorage.getItem(PIN_STORAGE_KEY);
       if (saved === EXPECTED_PIN) {
         setUnlocked(true);
@@ -133,14 +143,22 @@ export function PinGuard({ children }: { children: React.ReactNode }) {
             transition={springSnappy}
             className="flex w-full max-w-[320px] flex-col items-center"
           >
-            {/* Minimalist Dieter Rams status header */}
+            {/* Minimalist brand header with new BEbetter logo */}
             <div className="mb-8 flex flex-col items-center gap-3 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-surface shadow-gallery">
-                <Lock className="h-5 w-5 text-ink" strokeWidth={1.75} />
+              <div className="flex h-16 w-16 items-center justify-center overflow-hidden rounded-[20px] bg-[#FAF9F6] p-1.5 shadow-gallery ring-1 ring-black/[0.05]">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/logo-mark.png"
+                  alt="BEbetter"
+                  className="h-full w-full object-contain"
+                />
               </div>
               <div>
-                <h1 className="text-lg font-medium tracking-tight text-ink">BEbetter</h1>
-                <p className="mt-0.5 text-xs text-muted">Введите PIN-код доступа</p>
+                <h1 className="text-xl font-semibold tracking-tight text-ink">BEbetter</h1>
+                <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted">
+                  Move · Grow · Be
+                </p>
+                <p className="mt-2 text-xs text-secondary">Введите PIN-код доступа</p>
               </div>
             </div>
 
@@ -218,6 +236,16 @@ export function PinGuard({ children }: { children: React.ReactNode }) {
                 </motion.p>
               )}
             </AnimatePresence>
+
+            <div className="mt-8 w-full border-t border-hairline pt-5 text-center">
+              <Link
+                href="/kinomatch"
+                onClick={() => haptic(8)}
+                className="inline-flex items-center justify-center gap-2 rounded-2xl border border-hairline bg-surface px-4 py-2.5 text-xs font-medium text-ink shadow-gallery transition-colors hover:border-accent/50 hover:text-accent"
+              >
+                <span>🎬 Киномейтч (без входа)</span>
+              </Link>
+            </div>
           </motion.div>
         </div>
       )}

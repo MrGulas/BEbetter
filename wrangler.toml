@@ -15,3 +15,6 @@ enabled = true
 binding = "DB"
 database_name = "life-os-db"
 database_id = "3223e4a9-7ef7-4521-a41c-3432da05905e"
+
+[vars]
+STRAVA_CLIENT_ID = "300332"

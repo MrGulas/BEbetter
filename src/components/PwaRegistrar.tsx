@@ -10,9 +10,23 @@ export function PwaRegistrar() {
       return;
     }
 
+    let registration: ServiceWorkerRegistration | null = null;
+
     navigator.serviceWorker
-      .register('/sw.js', { scope: '/' })
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .then((reg) => {
+        registration = reg;
+        void reg.update().catch(() => {});
+      })
       .catch((err) => console.warn('[pwa] Service Worker registration failed:', err));
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && registration) {
+        void registration.update().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
   return null;

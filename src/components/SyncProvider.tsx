@@ -78,6 +78,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        inserted?: number;
+        updated?: number;
+        unchanged?: number;
         totalUpserted?: number;
         error?: string;
         timestamp?: string;
@@ -88,10 +91,29 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      await refreshAllActiveTables();
+      const inserted = data.inserted ?? 0;
+      const updated = data.updated ?? 0;
+      const unchanged = data.unchanged ?? 0;
+
+      // Also check Business 4-day follow-up timers & Gmail replies silently
+      await fetch('/api/business/gmail-sync', { method: 'POST', cache: 'no-store' }).catch(
+        () => {}
+      );
+
+      if (inserted > 0 || updated > 0) {
+        await refreshAllActiveTables();
+      }
       setLastSyncedAt(data.timestamp || new Date().toISOString());
       haptic([10, 30, 10]);
-      notify(`Синхронизировано с AI · обновлено записей: ${data.totalUpserted ?? 0}`, 'success');
+
+      if (inserted === 0 && updated === 0) {
+        notify(`Всё актуально (${unchanged} без изменений)`, 'success');
+      } else {
+        notify(
+          `Синхронизировано: +${inserted} новых, ${updated} обновлено (${unchanged} без изменений)`,
+          'success'
+        );
+      }
     } catch {
       notify('Ошибка сети при синхронизации с AI', 'error');
     } finally {
@@ -161,17 +183,17 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             transition={springSnappy}
             className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 md:bottom-8 md:left-auto md:right-8 md:translate-x-0"
           >
-            <div className="flex items-center gap-2.5 rounded-pill bg-ink px-4 py-2.5 text-xs font-medium text-canvas shadow-dock">
+            <div className="flex items-center gap-2.5 rounded-pill border border-white/15 bg-[#161618]/95 px-4 py-2.5 text-xs font-medium text-white shadow-dock backdrop-blur-md">
               <span
                 className={
                   toast.tone === 'success'
-                    ? 'h-2 w-2 rounded-full bg-emerald-400'
+                    ? 'h-2 w-2 shrink-0 rounded-full bg-emerald-400'
                     : toast.tone === 'error'
-                      ? 'h-2 w-2 rounded-full bg-accent'
-                      : 'h-2 w-2 rounded-full bg-canvas/50'
+                      ? 'h-2 w-2 shrink-0 rounded-full bg-orange-500'
+                      : 'h-2 w-2 shrink-0 rounded-full bg-zinc-400'
                 }
               />
-              <span>{toast.message}</span>
+              <span className="text-white">{toast.message}</span>
             </div>
           </motion.div>
         )}

@@ -7,7 +7,11 @@ import {
   TABLE_SCHEMAS,
   type TableName,
 } from '@/lib/schema';
-import { buildUpsertStatement, scheduleGoogleSheetsMirror } from '@/lib/sheets-bridge';
+import {
+  buildUpsertStatement,
+  scheduleDriveFolderRename,
+  scheduleGoogleSheetsMirror,
+} from '@/lib/sheets-bridge';
 
 type RouteContext = {
   params: Promise<{ table: string }>;
@@ -126,6 +130,8 @@ export async function POST(request: NextRequest, context: RouteContext) {
       pkValue: string;
     }> = [];
 
+    const tripRenames: Array<{ folderId: string; newTitle: string }> = [];
+
     for (const rawRow of rows) {
       if (table === 'trip_expenses') {
         const tripId = String(rawRow.trip_id ?? '');
@@ -136,6 +142,19 @@ export async function POST(request: NextRequest, context: RouteContext) {
           );
         }
       }
+      if (table === 'trips' && rawRow.id && typeof rawRow.title === 'string' && rawRow.title.trim()) {
+        const prevTrip = await db
+          .prepare(`SELECT title, drive_folder_id FROM trips WHERE id = ? LIMIT 1`)
+          .bind(String(rawRow.id))
+          .first<{ title: string | null; drive_folder_id: string | null }>();
+        const folderId =
+          (typeof rawRow.drive_folder_id === 'string' && rawRow.drive_folder_id.trim()) ||
+          prevTrip?.drive_folder_id ||
+          '';
+        if (prevTrip && prevTrip.title !== rawRow.title.trim() && folderId) {
+          tripRenames.push({ folderId, newTitle: rawRow.title.trim() });
+        }
+      }
       prepared.push(buildUpsertStatement(db, table, rawRow));
     }
 
@@ -143,6 +162,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
       await prepared[0].statement.run();
     } else {
       await db.batch(prepared.map((p) => p.statement));
+    }
+
+    for (const ren of tripRenames) {
+      scheduleDriveFolderRename(ren.folderId, ren.newTitle);
     }
 
     // Non-blocking Google Sheets mirror via Cloudflare ctx.waitUntil

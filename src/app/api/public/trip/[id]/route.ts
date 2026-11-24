@@ -1,34 +1,66 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getD1Database, getServerEnv } from '@/lib/cloudflare';
 import { OWNER_USER_ID, type GearRow, type TripExpenseRow, type TripRow } from '@/lib/schema';
-import { buildUpsertStatement, scheduleGoogleSheetsMirror } from '@/lib/sheets-bridge';
+import {
+  buildUpsertStatement,
+  scheduleDriveFolderRename,
+  scheduleGoogleSheetsMirror,
+} from '@/lib/sheets-bridge';
+import { slugifyTripTitle } from '@/lib/trip-utils';
 
 type RouteContext = {
   params: Promise<{ id: string }>;
 };
 
-async function verifyTripByToken(
+async function resolvePublicTrip(
   db: D1Database,
-  id: string,
-  token: string
+  idOrSlug: string,
+  token?: string | null
 ): Promise<TripRow | null> {
-  return db
+  const cleanId = decodeURIComponent(idOrSlug).trim();
+  const cleanToken = (token || '').trim();
+
+  // 1. Exact ID + share_token match (classic share links)
+  if (cleanToken) {
+    const byIdAndToken = await db
+      .prepare(
+        `SELECT id, user_id, title, dates, share_token, drive_folder_id, gpx_data, transit_json, waypoints_json
+         FROM trips
+         WHERE id = ? AND share_token = ?
+         LIMIT 1`
+      )
+      .bind(cleanId, cleanToken)
+      .first<TripRow>();
+    if (byIdAndToken) return byIdAndToken;
+  }
+
+  // 2. Short human-readable slug match (e.g. /trip/trail-run-jested) or direct share_token
+  const allTrips = await db
     .prepare(
       `SELECT id, user_id, title, dates, share_token, drive_folder_id, gpx_data, transit_json, waypoints_json
-       FROM trips
-       WHERE id = ? AND share_token = ?
-       LIMIT 1`
+       FROM trips`
     )
-    .bind(id, token)
-    .first<TripRow>();
+    .all<TripRow>();
+
+  const targetSlug = slugifyTripTitle(cleanId);
+  for (const row of allTrips.results ?? []) {
+    if (row.share_token && row.share_token === cleanId) return row;
+    if (slugifyTripTitle(row.title) === targetSlug) {
+      if (!cleanToken || !row.share_token || row.share_token === cleanToken) {
+        return row;
+      }
+    }
+  }
+
+  return null;
 }
 
 export async function GET(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
   const token = new URL(request.url).searchParams.get('token');
 
-  if (!id || !token) {
-    return NextResponse.json({ error: 'Trip ID and share token are required.' }, { status: 401 });
+  if (!id) {
+    return NextResponse.json({ error: 'Trip ID or slug is required.' }, { status: 400 });
   }
 
   const db = getD1Database();
@@ -37,9 +69,9 @@ export async function GET(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const trip = await verifyTripByToken(db, id, token);
+    const trip = await resolvePublicTrip(db, id, token);
     if (!trip) {
-      return NextResponse.json({ error: 'Trip not found or invalid share token.' }, { status: 404 });
+      return NextResponse.json({ error: 'Поездка не найдена.' }, { status: 404 });
     }
 
     const [expensesRes, gearRes] = await Promise.all([
@@ -58,13 +90,20 @@ export async function GET(request: NextRequest, context: RouteContext) {
         .all<GearRow>(),
     ]);
 
-    return NextResponse.json({
-      trip,
-      expenses: expensesRes.results ?? [],
-      ownerGear: gearRes.results ?? [],
-      ownerIban: getServerEnv('NEXT_PUBLIC_USER_IBAN') ?? null,
-      defaultDriveFolderId: getServerEnv('NEXT_PUBLIC_DRIVE_FOLDER_ID') ?? null,
-    });
+    return NextResponse.json(
+      {
+        trip,
+        expenses: expensesRes.results ?? [],
+        ownerGear: gearRes.results ?? [],
+        ownerIban: getServerEnv('NEXT_PUBLIC_USER_IBAN') ?? null,
+        defaultDriveFolderId: getServerEnv('NEXT_PUBLIC_DRIVE_FOLDER_ID') ?? null,
+      },
+      {
+        headers: {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+        },
+      }
+    );
   } catch (err) {
     console.error('[api/public/trip] GET failed:', err);
     return NextResponse.json({ error: 'Failed to load shared trip.' }, { status: 500 });
@@ -85,7 +124,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const trip = await verifyTripByToken(db, id, token);
+    const trip = await resolvePublicTrip(db, id, token);
     if (!trip) {
       return NextResponse.json({ error: 'Invalid trip token.' }, { status: 403 });
     }
@@ -138,7 +177,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const trip = await verifyTripByToken(db, id, token);
+    const trip = await resolvePublicTrip(db, id, token);
     if (!trip) {
       return NextResponse.json({ error: 'Invalid trip token.' }, { status: 403 });
     }
@@ -160,12 +199,15 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     const values = updates.map(([, val]) => val);
 
     await db
-      .prepare(`UPDATE trips SET ${setClause} WHERE id = ? AND share_token = ?`)
-      .bind(...values, trip.id, token)
+      .prepare(`UPDATE trips SET ${setClause} WHERE id = ?`)
+      .bind(...values, trip.id)
       .run();
 
-    const updated = await verifyTripByToken(db, trip.id, token);
+    const updated = await resolvePublicTrip(db, trip.id, trip.share_token);
     if (updated) {
+      if (updated.title && updated.title !== trip.title && updated.drive_folder_id) {
+        scheduleDriveFolderRename(updated.drive_folder_id, updated.title);
+      }
       scheduleGoogleSheetsMirror({
         action: 'upsert',
         table: 'trips',
@@ -197,7 +239,7 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const trip = await verifyTripByToken(db, id, token);
+    const trip = await resolvePublicTrip(db, id, token);
     if (!trip) {
       return NextResponse.json({ error: 'Invalid trip token.' }, { status: 403 });
     }

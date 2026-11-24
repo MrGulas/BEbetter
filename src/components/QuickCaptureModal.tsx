@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { motion } from 'framer-motion';
 import {
   Check,
   Clock,
@@ -14,10 +14,13 @@ import {
 } from 'lucide-react';
 import { optimisticUpsert } from '@/lib/offline-store';
 import { haptic } from '@/lib/haptics';
-import { springSheet, springSnappy } from '@/lib/motion';
+import { springSnappy } from '@/lib/motion';
 import { cn, formatMinutes, todayISO } from '@/lib/utils';
 import type { AiParseResult } from '@/app/api/ai-parse/route';
 import { useSync } from './SyncProvider';
+import { BottomSheet } from './ui/BottomSheet';
+import { DateDMYPicker } from './ui/DateDMYPicker';
+import { useSuccessFeedback } from './ui/ApplePayFeedback';
 
 export type QuickCaptureTab = 'inbox' | 'ai_parse';
 
@@ -42,6 +45,7 @@ export function QuickCaptureModal({
   onClose,
 }: QuickCaptureModalProps) {
   const { notify } = useSync();
+  const { triggerSuccess } = useSuccessFeedback();
   const [tab, setTab] = useState<QuickCaptureTab>(initialTab);
 
   // Inbox tab state
@@ -95,6 +99,7 @@ export function QuickCaptureModal({
     });
     setInboxText('');
     notify('Мысль сохранена в Inbox', 'success');
+    triggerSuccess('Сохранено в Inbox');
     onClose();
   };
 
@@ -197,6 +202,7 @@ export function QuickCaptureModal({
       setParsed(null);
       setExcluded(new Set());
       notify(`Сохранено записей в D1 + Sheets: ${savedCount}`, 'success');
+      triggerSuccess(`Сохранено: ${savedCount}`);
       onClose();
     } finally {
       setIsCommitting(false);
@@ -211,25 +217,8 @@ export function QuickCaptureModal({
     : 0;
 
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            onClick={onClose}
-            className="fixed inset-0 bg-ink/25 backdrop-blur-sm dark:bg-black/65"
-          />
-
-          <motion.div
-            initial={{ opacity: 0, y: 36, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 24, scale: 0.98 }}
-            transition={springSheet}
-            className="relative z-10 max-h-[88dvh] w-full max-w-xl overflow-y-auto rounded-t-3xl bg-surface p-6 shadow-dock sm:rounded-3xl"
-          >
+    <BottomSheet open={open} onClose={onClose} maxWidthClass="sm:max-w-xl">
+      <div className="p-5 sm:p-6">
             {/* Header */}
             <div className="mb-5 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -335,11 +324,11 @@ export function QuickCaptureModal({
                     <span className="font-mono text-[11px] text-muted">
                       gemini-2.5-flash → time_logs · daily_log · workouts · inbox
                     </span>
-                    <input
-                      type="date"
+                    <DateDMYPicker
                       value={aiDate}
-                      onChange={(e) => setAiDate(e.target.value)}
-                      className="rounded-xl bg-subtle px-2.5 py-1 font-mono text-[11px] text-ink focus:outline-none"
+                      onChange={setAiDate}
+                      ariaLabel="Дата для AI-разбора"
+                      className="rounded-xl bg-subtle px-2.5 py-1 text-[11px] ring-0"
                     />
                   </div>
 
@@ -589,9 +578,7 @@ export function QuickCaptureModal({
                 )}
               </div>
             )}
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+      </div>
+    </BottomSheet>
   );
 }

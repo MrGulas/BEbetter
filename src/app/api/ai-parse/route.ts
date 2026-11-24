@@ -176,7 +176,7 @@ export async function POST(request: NextRequest) {
   const apiKey = getServerEnv('GEMINI_API_KEY');
   if (!apiKey) {
     return NextResponse.json(
-      { error: 'GEMINI_API_KEY is not configured on the server.' },
+      { error: 'Не задан GEMINI_API_KEY в переменных Cloudflare' },
       { status: 500 }
     );
   }
@@ -210,12 +210,14 @@ export async function POST(request: NextRequest) {
   try {
     const candidateModels = [
       'gemini-2.5-flash',
-      'gemini-3.8-flash',
-      'gemini-3.5-flash-lite',
       'gemini-flash-latest',
+      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
     ];
     let usedModel = candidateModels[0];
     let geminiRes: Response | null = null;
+    let lastStatus = 502;
+    let hadTransientOverload = false;
     let lastErrText = '';
 
     const requestPayload = JSON.stringify({
@@ -235,44 +237,80 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    for (const model of candidateModels) {
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const retryDelaysMs = [800, 1600];
+
+    outer: for (const model of candidateModels) {
       usedModel = model;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: requestPayload,
-          signal: AbortSignal.timeout(12000),
-        });
 
-        if (res.ok) {
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        try {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: requestPayload,
+            signal: AbortSignal.timeout(14000),
+          });
+
+          if (res.ok) {
+            geminiRes = res;
+            break outer;
+          }
+
+          lastStatus = res.status;
+          lastErrText = await res.text().catch(() => '');
           geminiRes = res;
+
+          // Hard auth/bad-request errors should not retry
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            break outer;
+          }
+
+          // Model not found -> move to next fallback model immediately
+          if (res.status === 404) {
+            break;
+          }
+
+          // Transient overload (503) or rate limit (429): retry with 800ms -> 1600ms backoff
+          if (res.status === 503 || res.status === 429) {
+            hadTransientOverload = true;
+            if (attempt < retryDelaysMs.length) {
+              await sleep(retryDelaysMs[attempt]);
+              continue;
+            }
+          }
+          break;
+        } catch (fetchErr) {
+          lastStatus = 503;
+          lastErrText = String(fetchErr);
+          if (attempt < retryDelaysMs.length) {
+            await sleep(retryDelaysMs[attempt]);
+            continue;
+          }
           break;
         }
-
-        lastErrText = await res.text().catch(() => '');
-        geminiRes = res;
-
-        // Fall back to next model when unavailable (404), overloaded (503), or rate-limited (429)
-        if (res.status !== 404 && res.status !== 503 && res.status !== 429) {
-          break;
-        }
-      } catch (fetchErr) {
-        lastErrText = String(fetchErr);
-        continue;
       }
     }
 
     if (!geminiRes || !geminiRes.ok) {
-      const status = geminiRes?.status ?? 502;
+      const status = geminiRes?.status ?? lastStatus;
       console.error('[api/ai-parse] Gemini API error:', status, lastErrText.slice(0, 400));
+
+      let userMessage = `Ошибка Gemini API (HTTP ${status}). Попробуйте ещё раз.`;
+      if (status === 400 || status === 401 || status === 403) {
+        userMessage = 'Неверный или заблокированный GEMINI_API_KEY';
+      } else if (status === 503 || status === 429 || hadTransientOverload) {
+        userMessage = 'Серверы Gemini временно перегружены — попробуйте через 10 секунд';
+      }
+
       return NextResponse.json(
         {
-          error: `Ошибка Gemini API (HTTP ${status}). Проверьте GEMINI_API_KEY.`,
+          error: userMessage,
+          status,
           details: lastErrText.slice(0, 300),
         },
-        { status: 502 }
+        { status: status === 401 || status === 403 ? status : 502 }
       );
     }
 

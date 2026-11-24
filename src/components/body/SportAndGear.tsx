@@ -15,12 +15,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Card, SectionLabel } from '@/components/ui/Card';
+import { DateDMYPicker } from '@/components/ui/DateDMYPicker';
 import { useTable } from '@/hooks/useTable';
 import { useSync } from '@/components/SyncProvider';
 import { haptic } from '@/lib/haptics';
 import { springSnappy } from '@/lib/motion';
 import type { GearRow, WorkoutRow } from '@/lib/schema';
-import { cn, formatGrams, todayISO } from '@/lib/utils';
+import { cn, formatDateDMY, formatGrams, todayISO } from '@/lib/utils';
 
 type WorkoutView = 'calendar' | 'list';
 
@@ -198,7 +199,7 @@ export function SportSection() {
               <span className="font-mono text-xs text-muted">ms</span>
             </div>
             <div className="mt-1 font-mono text-[10px] text-secondary">
-              {latestPolar?.date || 'Нет замеров'}
+              {latestPolar?.date ? formatDateDMY(latestPolar.date) : 'Нет замеров'}
             </div>
           </div>
 
@@ -291,7 +292,7 @@ export function SportSection() {
                 key={row.date}
                 className="shrink-0 rounded-xl bg-subtle/40 px-3 py-2 font-mono text-[11px]"
               >
-                <div className="text-muted">{row.date.slice(5)}</div>
+                <div className="text-muted">{formatDateDMY(row.date)}</div>
                 <div className="mt-0.5 text-ink">
                   S:{row.sleep_score ?? '—'} · HRV:{row.hrv ?? '—'}
                 </div>
@@ -364,7 +365,7 @@ export function SportSection() {
                     onClick={() => setSelectedDate(null)}
                     className="rounded-pill bg-surface px-2 py-0.5 font-mono text-[10px] text-accent shadow-gallery"
                   >
-                    Сброс ({selectedDate.slice(5)})
+                    Сброс ({formatDateDMY(selectedDate)})
                   </button>
                 )}
               </div>
@@ -427,11 +428,11 @@ export function SportSection() {
         {/* Add Workout Form */}
         <form onSubmit={handleAddWorkout} className="mb-6 space-y-2.5 rounded-2xl bg-subtle/50 p-4">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-            <input
-              type="date"
+            <DateDMYPicker
               value={woDate}
-              onChange={(e) => setWoDate(e.target.value)}
-              className="rounded-xl bg-surface px-3 py-2 font-mono text-xs text-ink focus:outline-none sm:col-span-3"
+              onChange={setWoDate}
+              ariaLabel="Дата тренировки"
+              className="rounded-xl bg-surface px-3 py-2 text-xs ring-0 sm:col-span-3"
             />
             <input
               type="text"
@@ -519,7 +520,7 @@ export function SportSection() {
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-ink">{wo.type}</span>
-                          <span className="font-mono text-[11px] text-muted">{wo.date}</span>
+                          <span className="font-mono text-[11px] text-muted">{formatDateDMY(wo.date)}</span>
                         </div>
                         {wo.plan_details && (
                           <p className="mt-0.5 text-xs text-secondary">{wo.plan_details}</p>
@@ -661,11 +662,11 @@ export function GearCatalogSection() {
           placeholder="Вес (г)"
           className="rounded-2xl bg-subtle px-3 py-2.5 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
         />
-        <input
-          type="date"
+        <DateDMYPicker
           value={purchaseDate}
-          onChange={(e) => setPurchaseDate(e.target.value)}
-          className="rounded-2xl bg-subtle px-2.5 py-2.5 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
+          onChange={setPurchaseDate}
+          ariaLabel="Дата покупки"
+          className="rounded-2xl bg-subtle px-2.5 py-2.5 text-xs ring-0 sm:col-span-2"
         />
         <input
           type="number"
@@ -705,7 +706,7 @@ export function GearCatalogSection() {
                       {item.purchase_date && (
                         <>
                           <span>·</span>
-                          <span>куплено {item.purchase_date}</span>
+                          <span>куплено {formatDateDMY(item.purchase_date)}</span>
                         </>
                       )}
                     </div>

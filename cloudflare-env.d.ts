@@ -6,6 +6,15 @@ interface __BaseEnv_CloudflareEnv {
 	ASSETS: Fetcher;
 	GOOGLE_SHEETS_WEBHOOK_URL: string;
 	GEMINI_API_KEY: string;
+	TMDB_API_KEY?: string;
+	STRAVA_CLIENT_ID?: string;
+	STRAVA_CLIENT_SECRET?: string;
+	STRAVA_REFRESH_TOKEN?: string;
+	POLAR_CLIENT_ID?: string;
+	POLAR_CLIENT_SECRET?: string;
+	GOOGLE_CLIENT_ID?: string;
+	GOOGLE_CLIENT_SECRET?: string;
+	GCAL_ICS_URL?: string;
 	NEXT_PUBLIC_DRIVE_FOLDER_ID: string;
 	NEXT_PUBLIC_USER_IBAN: string;
 	NEXT_PUBLIC_APP_PIN: string;

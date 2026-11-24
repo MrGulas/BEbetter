@@ -4,6 +4,7 @@ import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Backpack, Check, PackagePlus, Plus, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { Card, SectionLabel } from '@/components/ui/Card';
+import { RollingNumber } from '@/components/ui/RollingNumber';
 import { haptic } from '@/lib/haptics';
 import { springSnappy } from '@/lib/motion';
 import type { GearRow } from '@/lib/schema';
@@ -201,10 +202,14 @@ export function TripOverviewPackingTab({
         <Card className="p-5">
           <div className="text-[11px] uppercase tracking-[0.12em] text-muted">Общий вес</div>
           <div className="mt-2 font-mono text-2xl font-medium text-ink">
-            {formatGrams(weights.totalGrams)}
+            {weights.totalGrams >= 1000 ? (
+              <RollingNumber value={weights.totalGrams / 1000} decimals={2} suffix=" кг" />
+            ) : (
+              <RollingNumber value={weights.totalGrams} suffix=" г" />
+            )}
           </div>
           <div className="mt-1 font-mono text-[11px] text-secondary">
-            {weights.totalGrams} g
+            <RollingNumber value={weights.totalGrams} suffix=" g" />
           </div>
         </Card>
 

@@ -2,13 +2,16 @@
 
 import React, { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Check, Pause, Play, Plus, Trash2 } from 'lucide-react';
+import { Check, FileText, Pause, Play, Plus, Trash2 } from 'lucide-react';
 import { Card, SectionLabel } from '@/components/ui/Card';
 import { useWorkTimer } from '@/components/TimerProvider';
+import { useSync } from '@/components/SyncProvider';
+import { TaskSidePeekDrawer } from '@/components/focus/TaskSidePeekDrawer';
 import { useTable } from '@/hooks/useTable';
 import { haptic } from '@/lib/haptics';
 import { springSnappy } from '@/lib/motion';
-import { cn, todayISO } from '@/lib/utils';
+import { getSubtaskStats } from '@/lib/task-utils';
+import { cn, formatDateDMY, formatDateTimeDMY, isProcessedFlag, todayISO } from '@/lib/utils';
 
 type TabKey = 'tasks' | 'goals' | 'inbox' | 'daily_log';
 
@@ -21,12 +24,28 @@ const SEGMENTS: Array<{ id: TabKey; label: string }> = [
 
 export default function TasksPage() {
   const [segment, setSegment] = useState<TabKey>('tasks');
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const { state: timerState, startTimer, pauseTimer } = useWorkTimer();
+  const { notify } = useSync();
 
   const tasks = useTable('tasks');
   const goals = useTable('goals');
   const inbox = useTable('inbox');
+  const notesTable = useTable('notes');
   const dailyLog = useTable('daily_log');
+
+  const activeTask = useMemo(
+    () => (activeTaskId ? tasks.rows.find((t) => t.id === activeTaskId) ?? null : null),
+    [activeTaskId, tasks.rows]
+  );
+
+  const existingProjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of tasks.rows) {
+      if (t.project && t.project.trim()) set.add(t.project.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [tasks.rows]);
 
   // Forms
   const [taskTitle, setTaskTitle] = useState('');
@@ -52,44 +71,46 @@ export default function TasksPage() {
 
   return (
     <div className="space-y-8">
-      <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="font-mono text-xs uppercase tracking-[0.14em] text-muted">
+          <p className="hidden font-mono text-xs uppercase tracking-[0.14em] text-muted sm:block">
             Execution &amp; Reflection
           </p>
-          <h1 className="mt-2 text-3xl font-medium tracking-tight text-ink">
+          <h1 className="text-2xl font-medium tracking-tight text-ink sm:mt-1.5 sm:text-3xl">
             Задачи и Цели
           </h1>
         </div>
 
-        {/* Segmented Control */}
-        <div className="inline-grid grid-cols-4 gap-1 rounded-2xl bg-surface p-1 shadow-gallery">
-          {SEGMENTS.map((s) => {
-            const active = segment === s.id;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => {
-                  haptic(10);
-                  setSegment(s.id);
-                }}
-                className={cn(
-                  'relative rounded-xl px-3.5 py-2 text-xs font-medium transition-colors',
-                  active ? 'text-ink' : 'text-secondary hover:text-ink'
-                )}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="tasks-segment"
-                    transition={springSnappy}
-                    className="absolute inset-0 rounded-xl bg-subtle"
-                  />
-                )}
-                <span className="relative z-10">{s.label}</span>
-              </button>
-            );
-          })}
+        {/* Swipeable Segmented Control on mobile */}
+        <div className="-mx-4 overflow-x-auto px-4 no-scrollbar sm:mx-0 sm:px-0">
+          <div className="inline-grid min-w-max grid-cols-4 gap-1 rounded-2xl bg-surface p-1 shadow-gallery">
+            {SEGMENTS.map((s) => {
+              const active = segment === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    haptic(10);
+                    setSegment(s.id);
+                  }}
+                  className={cn(
+                    'relative min-h-[40px] whitespace-nowrap rounded-xl px-3 text-sm font-medium transition-colors',
+                    active ? 'text-ink' : 'text-secondary hover:text-ink'
+                  )}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="tasks-segment"
+                      transition={springSnappy}
+                      className="absolute inset-0 rounded-xl bg-subtle"
+                    />
+                  )}
+                  <span className="relative z-10">{s.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </header>
 
@@ -153,20 +174,25 @@ export default function TasksPage() {
             <ul className="space-y-1.5">
               {sortedTasks.map((task) => {
                 const done = task.status === 'done';
+                const subStats = getSubtaskStats(task.subtasks_json);
+                const hasDesc = Boolean(task.description_md && task.description_md.trim());
                 return (
                   <li
                     key={task.id}
-                    className="group flex items-center justify-between gap-3 rounded-2xl px-3 py-2.5 transition-colors hover:bg-subtle/70"
+                    onClick={() => {
+                      haptic(8);
+                      setActiveTaskId(task.id);
+                    }}
+                    className="group flex cursor-pointer items-center justify-between gap-3 rounded-2xl px-3 py-2.5 transition-colors hover:bg-subtle/70"
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        haptic(10);
-                        void tasks.upsert({ ...task, status: done ? 'todo' : 'done' });
-                      }}
-                      className="flex flex-1 items-center gap-3 text-left"
-                    >
-                      <span
+                    <div className="flex flex-1 items-center gap-3 text-left">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          haptic(10);
+                          void tasks.upsert({ ...task, status: done ? 'todo' : 'done' });
+                        }}
                         className={cn(
                           'flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors',
                           done
@@ -177,7 +203,7 @@ export default function TasksPage() {
                         )}
                       >
                         {done && <Check className="h-3 w-3" strokeWidth={2.5} />}
-                      </span>
+                      </button>
                       <span
                         className={cn(
                           'text-sm',
@@ -186,16 +212,25 @@ export default function TasksPage() {
                       >
                         {task.title}
                       </span>
-                    </button>
+                      {subStats.total > 0 && (
+                        <span className="rounded-pill bg-subtle px-2 py-0.5 font-mono text-[10px] text-secondary tabular-nums">
+                          ✓ {subStats.done}/{subStats.total}
+                        </span>
+                      )}
+                      {hasDesc && <FileText className="h-3.5 w-3.5 shrink-0 text-muted" />}
+                    </div>
 
-                    <div className="flex items-center gap-2">
+                    <div
+                      className="flex items-center gap-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       {task.project && (
                         <span className="rounded-pill bg-subtle px-2.5 py-0.5 text-[11px] text-secondary">
                           {task.project}
                         </span>
                       )}
                       <span className="font-mono text-[11px] text-muted">
-                        {task.due_date || '—'}
+                        {formatDateDMY(task.due_date)}
                       </span>
                       <button
                         type="button"
@@ -371,7 +406,7 @@ export default function TasksPage() {
           </form>
 
           <ul className="space-y-2">
-            {inbox.rows.map((item) => (
+            {inbox.rows.filter((item) => !isProcessedFlag(item.processed)).map((item) => (
               <li
                 key={item.id}
                 className="flex items-center justify-between gap-3 rounded-2xl bg-subtle/50 px-4 py-3"
@@ -381,10 +416,32 @@ export default function TasksPage() {
                     {item.text}
                   </p>
                   <p className="mt-1 font-mono text-[10px] text-muted">
-                    {item.type} · {item.created_at?.slice(0, 16).replace('T', ' ')}
+                    {item.type} · {formatDateTimeDMY(item.created_at)}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      haptic(10);
+                      const firstLine = item.text.split(/\r?\n/)[0].trim();
+                      const title = firstLine.length > 64 ? `${firstLine.slice(0, 64)}…` : firstLine || 'Заметка из Inbox';
+                      await notesTable.upsert({
+                        title,
+                        category: 'Inbox',
+                        tags: 'inbox',
+                        content_md: item.text,
+                        is_pinned: 0,
+                        updated_at: new Date().toISOString(),
+                      });
+                      await inbox.upsert({ ...item, processed: 1 });
+                      notify('Перенесено в Заметки', 'success');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-pill bg-surface px-3 py-1 text-[11px] font-medium text-ink shadow-gallery transition-colors hover:bg-ink hover:text-canvas"
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>В заметки</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -474,7 +531,7 @@ export default function TasksPage() {
               >
                 <div>
                   <div className="flex items-center gap-2 font-mono text-[11px] text-muted">
-                    <span>{entry.date}</span>
+                    <span>{formatDateDMY(entry.date)}</span>
                     {entry.start_time && <span>{entry.start_time}</span>}
                     {entry.category && (
                       <span className="rounded-pill bg-surface px-2 py-0.5 text-secondary">
@@ -503,6 +560,12 @@ export default function TasksPage() {
           </ul>
         </Card>
       )}
+
+      <TaskSidePeekDrawer
+        task={activeTask}
+        onClose={() => setActiveTaskId(null)}
+        existingProjects={existingProjects}
+      />
     </div>
   );
 }

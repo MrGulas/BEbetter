@@ -5,7 +5,12 @@ CREATE TABLE IF NOT EXISTS goals (
   quarter TEXT,
   status TEXT DEFAULT 'active',
   progress INTEGER DEFAULT 0,
-  notes TEXT
+  notes TEXT,
+  deadline TEXT,
+  progress_mode TEXT DEFAULT 'manual',
+  current_value REAL,
+  target_value REAL,
+  unit TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -17,7 +22,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT DEFAULT 'todo',
   priority TEXT DEFAULT 'medium',
   due_date TEXT,
-  total_min INTEGER DEFAULT 0
+  total_min INTEGER DEFAULT 0,
+  description_md TEXT,
+  subtasks_json TEXT,
+  est_min INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS daily_log (
@@ -46,6 +54,7 @@ CREATE TABLE IF NOT EXISTS time_logs (
   date TEXT NOT NULL,
   project TEXT,
   task_id TEXT,
+  goal_id TEXT,
   start_iso TEXT,
   end_iso TEXT,
   duration_min INTEGER DEFAULT 0,
@@ -60,7 +69,13 @@ CREATE TABLE IF NOT EXISTS workouts (
   plan_details TEXT,
   status TEXT DEFAULT 'planned',
   rpe_score INTEGER,
-  feeling_notes TEXT
+  feeling_notes TEXT,
+  strava_activity_id TEXT,
+  distance_km REAL,
+  duration_min INTEGER,
+  elevation_m INTEGER,
+  avg_hr INTEGER,
+  pace_label TEXT
 );
 
 CREATE TABLE IF NOT EXISTS polar_health (
@@ -70,7 +85,10 @@ CREATE TABLE IF NOT EXISTS polar_health (
   hrv INTEGER,
   resting_hr INTEGER,
   recharge_status TEXT,
-  actual_workout TEXT
+  actual_workout TEXT,
+  weight_kg REAL,
+  soreness INTEGER,
+  running_index INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS gear (
@@ -129,7 +147,8 @@ CREATE TABLE IF NOT EXISTS tea (
   steep_sec_list TEXT,
   grams_per_100ml REAL,
   effect_tag TEXT,
-  notes TEXT
+  notes TEXT,
+  image_url TEXT
 );
 
 CREATE TABLE IF NOT EXISTS recipes (
@@ -140,5 +159,68 @@ CREATE TABLE IF NOT EXISTS recipes (
   prep_min INTEGER,
   macros TEXT,
   ingredients TEXT,
-  steps_json TEXT
+  steps_json TEXT,
+  cover_url TEXT,
+  servings INTEGER DEFAULT 2
+);
+
+CREATE TABLE IF NOT EXISTS notes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  title TEXT NOT NULL,
+  category TEXT,
+  tags TEXT,
+  content_md TEXT,
+  is_pinned INTEGER DEFAULT 0,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ui_settings (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  value_json TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  collection_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  subtitle TEXT,
+  category_tags TEXT,
+  mood_tags TEXT,
+  rating REAL,
+  duration_min INTEGER,
+  status TEXT DEFAULT 'want',
+  cover_url TEXT,
+  notes_md TEXT,
+  added_by TEXT,
+  created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS watch_rooms (
+  code TEXT PRIMARY KEY,
+  source TEXT DEFAULT 'tmdb',
+  status TEXT DEFAULT 'lobby',
+  deck_size INTEGER DEFAULT 15,
+  deck_json TEXT NOT NULL,
+  participants_json TEXT DEFAULT '[]',
+  votes_json TEXT DEFAULT '{}',
+  votes_p1_json TEXT DEFAULT '{}',
+  votes_p2_json TEXT DEFAULT '{}',
+  p1_name TEXT DEFAULT 'Игрок 1',
+  p2_name TEXT DEFAULT 'Игрок 2',
+  created_at TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS integrations (
+  provider TEXT PRIMARY KEY,
+  access_token TEXT,
+  refresh_token TEXT,
+  expires_at INTEGER,
+  athlete_json TEXT,
+  last_synced_at TEXT,
+  updated_at TEXT
 );

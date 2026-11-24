@@ -1,21 +1,60 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { ChevronLeft, ChevronRight, Plus, Trash2 } from 'lucide-react';
-import { Card, SectionLabel } from '@/components/ui/Card';
+import {
+  Calendar,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  MapPin,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { BottomSheet } from '@/components/ui/BottomSheet';
+import { Card } from '@/components/ui/Card';
+import { useSync } from '@/components/SyncProvider';
+import { useWorkTimer } from '@/components/TimerProvider';
 import { useTable } from '@/hooks/useTable';
 import { haptic } from '@/lib/haptics';
 import { springSnappy } from '@/lib/motion';
-import { cn, formatMinutes, todayISO } from '@/lib/utils';
+import type { CalendarEventItem } from '@/lib/ics-parser';
+import type { TimeLogRow } from '@/lib/schema';
+import { cn, formatDateDMY, formatMinutes, toPragueDateISO, todayISO } from '@/lib/utils';
 
-type PanelTab = 'timeline' | 'weekly';
+export type TimelinePanelTab = 'timeline' | 'weekly';
 
-const START_HOUR = 7;
+const START_HOUR = 8;
 const END_HOUR = 23;
 const TOTAL_HOURS = END_HOUR - START_HOUR;
-const HOUR_HEIGHT = 44; // px per hour
+const HOUR_HEIGHT = 28;
 const WEEKLY_TARGET_KEY = 'bebetter_weekly_hours_target_v1';
+const GCAL_LOCAL_CACHE_PREFIX = 'bebetter_gcal_v1_';
+
+const PROJECT_COLORS = [
+  '#F97316',
+  '#38BDF8',
+  '#10B981',
+  '#A78BFA',
+  '#F59E0B',
+  '#F43F5E',
+];
+
+const TIME_SLOTS_24H: string[] = (() => {
+  const slots: string[] = [];
+  for (let h = 6; h <= 23; h++) {
+    for (const m of [0, 15, 30, 45]) {
+      slots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+    }
+  }
+  return slots;
+})();
 
 interface TimelineBlock {
   id: string;
@@ -27,37 +66,63 @@ interface TimelineBlock {
   title: string;
   category: string;
   durationMin: number;
-  mood?: number | null;
 }
 
-function parseHHMMToMin(hhmm?: string | null): number | null {
-  if (!hhmm) return null;
-  const match = hhmm.match(/(\d{1,2}):(\d{2})/);
-  if (!match) return null;
-  const h = Number(match[1]);
-  const m = Number(match[2]);
-  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
-  return h * 60 + m;
+export interface GcalSummaryInfo {
+  configured: boolean;
+  count: number;
+  totalMin: number;
 }
 
-function isoToHHMM(iso?: string | null): string | null {
+function parseHHMM(val?: string | null): number | null {
+  if (!val) return null;
+  const m = val.match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function isoToMinutes(iso?: string | null): { min: number; label: string } | null {
   if (!iso) return null;
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Prague',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const hh = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
+    const mm = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+    return {
+      min: hh * 60 + mm,
+      label: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+    };
+  } catch {
+    const min = d.getHours() * 60 + d.getMinutes();
+    return {
+      min,
+      label: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`,
+    };
+  }
 }
 
-function shiftDate(isoDate: string, deltaDays: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
-  return dt.toISOString().slice(0, 10);
+function shiftDate(iso: string, deltaDays: number): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, (d || 1) + deltaDays);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
 }
 
-function getCurrentWeekDates(): Array<{ iso: string; label: string }> {
+function getWeekDays(weekOffset = 0): Array<{ iso: string; label: string }> {
   const now = new Date();
-  const day = now.getDay(); // 0=Sun, 1=Mon
+  const day = now.getDay();
   const diffToMon = day === 0 ? -6 : 1 - day;
-  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon);
+  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon + weekOffset * 7);
   const labels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
   return labels.map((label, idx) => {
     const dt = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + idx);
@@ -68,178 +133,604 @@ function getCurrentWeekDates(): Array<{ iso: string; label: string }> {
   });
 }
 
-export function DayTimelineAndWeekly() {
+function computeMergedBusyMinutes(
+  intervals: Array<[number, number]>,
+  windowStart: number,
+  windowEnd: number
+): number {
+  if (windowEnd <= windowStart) return 0;
+  const clipped = intervals
+    .map(([s, e]) => [Math.max(windowStart, s), Math.min(windowEnd, e)] as [number, number])
+    .filter(([s, e]) => e > s)
+    .sort((a, b) => a[0] - b[0]);
+
+  let busy = 0;
+  let curS = -1;
+  let curE = -1;
+  for (const [s, e] of clipped) {
+    if (curS === -1) {
+      curS = s;
+      curE = e;
+    } else if (s <= curE) {
+      curE = Math.max(curE, e);
+    } else {
+      busy += curE - curS;
+      curS = s;
+      curE = e;
+    }
+  }
+  if (curS !== -1) busy += curE - curS;
+  return busy;
+}
+
+interface DayTimelineAndWeeklyProps {
+  forcedTab?: TimelinePanelTab;
+  hideTabSwitcher?: boolean;
+  onGcalSummaryChange?: (summary: GcalSummaryInfo) => void;
+}
+
+export function DayTimelineAndWeekly({
+  forcedTab,
+  hideTabSwitcher = false,
+  onGcalSummaryChange,
+}: DayTimelineAndWeeklyProps) {
   const dailyLog = useTable('daily_log');
   const timeLogs = useTable('time_logs');
   const tasks = useTable('tasks');
+  const { startTimer } = useWorkTimer();
 
-  const [tab, setTab] = useState<PanelTab>('timeline');
+  const [internalTab, setInternalTab] = useState<TimelinePanelTab>('timeline');
+  const tab = forcedTab ?? internalTab;
+
   const [selectedDate, setSelectedDate] = useState(todayISO());
   const [weeklyTargetHours, setWeeklyTargetHours] = useState(35);
+  const [editingTarget, setEditingTarget] = useState(false);
+  const [targetDraft, setTargetDraft] = useState('35');
+  const [dragOverHour, setDragOverHour] = useState<number | null>(null);
+  const [hoveredDayIso, setHoveredDayIso] = useState<string | null>(null);
 
-  // Quick manual block form for daily_log
+  // Google Calendar state
+  const [gcalEvents, setGcalEvents] = useState<CalendarEventItem[]>([]);
+  const [gcalConfigured, setGcalConfigured] = useState<boolean>(true);
+  const [gcalLoading, setGcalLoading] = useState<boolean>(false);
+  const [gcalHintOpen, setGcalHintOpen] = useState<boolean>(false);
+
+  // Quick-add timeline block state
   const [addingBlock, setAddingBlock] = useState(false);
-  const [startTime, setStartTime] = useState('10:00');
-  const [endTime, setEndTime] = useState('11:30');
-  const [category, setCategory] = useState('Focus');
+  const [startTime, setStartTime] = useState('09:00');
+  const [endTime, setEndTime] = useState('10:30');
+  const [category, setCategory] = useState('Deep Work');
   const [summary, setSummary] = useState('');
-  const [mood, setMood] = useState(4);
 
   useEffect(() => {
     try {
-      const saved = Number(localStorage.getItem(WEEKLY_TARGET_KEY));
-      if (Number.isFinite(saved) && saved > 0) setWeeklyTargetHours(saved);
+      const saved = localStorage.getItem(WEEKLY_TARGET_KEY);
+      if (saved) {
+        const n = Number(saved);
+        if (n >= 5 && n <= 80) {
+          setWeeklyTargetHours(n);
+          setTargetDraft(String(n));
+        }
+      }
     } catch {
-      // ignore
+      // Ignore storage error
     }
   }, []);
 
-  const updateWeeklyTarget = (next: number) => {
-    const safe = Math.max(1, Math.min(100, Math.round(next)));
-    setWeeklyTargetHours(safe);
-    try {
-      localStorage.setItem(WEEKLY_TARGET_KEY, String(safe));
-    } catch {
-      // ignore
-    }
-  };
+  const loadCalendarEvents = useCallback(
+    async (dateIso: string, refresh = false) => {
+      // Instant local cache hydration so initial render is 0ms and non-blocking
+      if (!refresh && typeof window !== 'undefined') {
+        try {
+          const cachedRaw = window.localStorage.getItem(`${GCAL_LOCAL_CACHE_PREFIX}${dateIso}`);
+          if (cachedRaw) {
+            const parsed = JSON.parse(cachedRaw) as {
+              configured?: boolean;
+              events?: CalendarEventItem[];
+            };
+            if (Array.isArray(parsed.events)) {
+              setGcalConfigured(parsed.configured !== false);
+              setGcalEvents(parsed.events);
+              if (dateIso === todayISO() && onGcalSummaryChange) {
+                const timed = parsed.events.filter((e) => !e.is_all_day);
+                const totalMin = timed.reduce((acc, e) => {
+                  const s = parseHHMM(e.start_time) ?? 0;
+                  const en = parseHHMM(e.end_time) ?? s;
+                  return acc + Math.max(0, en - s);
+                }, 0);
+                onGcalSummaryChange({
+                  configured: parsed.configured !== false,
+                  count: parsed.events.length,
+                  totalMin,
+                });
+              }
+            }
+          }
+        } catch {
+          // Ignore corrupt cache
+        }
+      }
 
-  // Merge daily_log + time_logs for selectedDate into visual timeline blocks
-  const { timedBlocks, untimedBlocks, dayTotalMin } = useMemo(() => {
+      setGcalLoading(true);
+      try {
+        const res = await fetch(
+          `/api/calendar/events?date=${encodeURIComponent(dateIso)}${refresh ? '&refresh=1' : ''}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          ok?: boolean;
+          configured?: boolean;
+          events?: CalendarEventItem[];
+        };
+        const evs = Array.isArray(json.events) ? json.events : [];
+        const cfg = json.configured !== false;
+        setGcalConfigured(cfg);
+        setGcalEvents(evs);
+
+        try {
+          window.localStorage.setItem(
+            `${GCAL_LOCAL_CACHE_PREFIX}${dateIso}`,
+            JSON.stringify({ configured: cfg, events: evs, ts: Date.now() })
+          );
+        } catch {
+          // Ignore quota errors
+        }
+
+        if (dateIso === todayISO() && onGcalSummaryChange) {
+          const timed = evs.filter((e) => !e.is_all_day);
+          const totalMin = timed.reduce((acc, e) => {
+            const s = parseHHMM(e.start_time) ?? 0;
+            const en = parseHHMM(e.end_time) ?? s;
+            return acc + Math.max(0, en - s);
+          }, 0);
+          onGcalSummaryChange({
+            configured: cfg,
+            count: evs.length,
+            totalMin,
+          });
+        }
+      } catch {
+        // Offline or network error
+      } finally {
+        setGcalLoading(false);
+      }
+    },
+    [onGcalSummaryChange]
+  );
+
+  useEffect(() => {
+    void loadCalendarEvents(selectedDate);
+  }, [loadCalendarEvents, selectedDate]);
+
+  // Normalize effective date for a time_log row (handles Europe/Prague start_iso)
+  const getTimeLogDate = useCallback((l: { date?: string | null; start_iso?: string | null }) => {
+    const byStart = toPragueDateISO(l.start_iso);
+    if (byStart) return byStart;
+    return l.date ? l.date.slice(0, 10) : '';
+  }, []);
+
+  // Build Fact/Focus timeline blocks for selectedDate (deduplicating dl_tl_* mirrors)
+  const dayBlocks = useMemo<TimelineBlock[]>(() => {
     const blocks: TimelineBlock[] = [];
-
-    for (const row of dailyLog.rows) {
-      if (row.date !== selectedDate) continue;
-      const sMin = parseHHMMToMin(row.start_time);
-      const eMin = parseHHMMToMin(row.end_time);
-      const duration =
-        sMin != null && eMin != null && eMin > sMin ? eMin - sMin : 45;
-      blocks.push({
-        id: row.id,
-        source: 'daily_log',
-        startMin: sMin,
-        endMin: eMin ?? (sMin != null ? sMin + duration : null),
-        startLabel: row.start_time || '',
-        endLabel: row.end_time || '',
-        title: row.summary || row.category || 'Блок дня',
-        category: row.category || 'Life',
-        durationMin: duration,
-        mood: row.mood,
-      });
-    }
+    const seenTimeLogIds = new Set<string>();
 
     for (const log of timeLogs.rows) {
-      if (log.date !== selectedDate) continue;
-      const startHHMM = isoToHHMM(log.start_iso);
-      const endHHMM = isoToHHMM(log.end_iso);
-      const sMin = parseHHMMToMin(startHHMM);
-      const duration = Math.max(1, Number(log.duration_min) || 15);
-      const eMin = parseHHMMToMin(endHHMM) ?? (sMin != null ? sMin + duration : null);
+      if (getTimeLogDate(log) !== selectedDate) continue;
+      seenTimeLogIds.add(log.id);
+      const startInfo = isoToMinutes(log.start_iso);
+      const endInfo = isoToMinutes(log.end_iso);
+      const dur = Number(log.duration_min) || 0;
+
+      let sMin = startInfo?.min ?? null;
+      let eMin = endInfo?.min ?? null;
+      if (sMin !== null && eMin === null) eMin = sMin + Math.max(15, dur);
+      if (sMin !== null && eMin !== null && eMin <= sMin) eMin = sMin + Math.max(15, dur);
+
       blocks.push({
         id: log.id,
         source: 'time_logs',
         startMin: sMin,
         endMin: eMin,
-        startLabel: startHHMM || '',
-        endLabel: endHHMM || '',
-        title: log.notes ? `${log.project || 'Focus'} · ${log.notes}` : log.project || 'Focus',
+        startLabel: startInfo?.label || '—',
+        endLabel: endInfo?.label || '—',
+        title: log.notes || log.project || 'Focus session',
         category: log.project || 'Focus',
-        durationMin: duration,
+        durationMin: dur,
       });
     }
 
-    const timed = blocks
-      .filter((b) => b.startMin != null)
-      .sort((a, b) => (a.startMin ?? 0) - (b.startMin ?? 0));
-    const untimed = blocks.filter((b) => b.startMin == null);
+    for (const row of dailyLog.rows) {
+      if (row.date !== selectedDate) continue;
+      if (row.id.startsWith('dl_tl_')) {
+        const linkedId = row.id.slice('dl_tl_'.length);
+        if (seenTimeLogIds.has(linkedId)) continue;
+      }
+      const sMin = parseHHMM(row.start_time);
+      const eMin = parseHHMM(row.end_time);
+      const dur = sMin !== null && eMin !== null && eMin > sMin ? eMin - sMin : 45;
+      blocks.push({
+        id: row.id,
+        source: 'daily_log',
+        startMin: sMin,
+        endMin: eMin ?? (sMin !== null ? sMin + dur : null),
+        startLabel: row.start_time || '—',
+        endLabel: row.end_time || '—',
+        title: row.summary || row.category || 'Блок',
+        category: row.category || 'Focus',
+        durationMin: dur,
+      });
+    }
 
-    const trackedMin = timeLogs.rows
-      .filter((l) => l.date === selectedDate)
-      .reduce((acc, l) => acc + (Number(l.duration_min) || 0), 0);
+    return blocks.sort((a, b) => (a.startMin ?? 9999) - (b.startMin ?? 9999));
+  }, [dailyLog.rows, getTimeLogDate, selectedDate, timeLogs.rows]);
 
-    return { timedBlocks: timed, untimedBlocks: untimed, dayTotalMin: trackedMin };
-  }, [dailyLog.rows, selectedDate, timeLogs.rows]);
+  const scheduledFactBlocks = useMemo(
+    () => dayBlocks.filter((b) => b.startMin !== null && b.endMin !== null),
+    [dayBlocks]
+  );
+  const unscheduledFactBlocks = useMemo(
+    () => dayBlocks.filter((b) => b.startMin === null || b.endMin === null),
+    [dayBlocks]
+  );
 
-  // Weekly Summary Metrics (Plan vs Actual)
-  const weeklyStats = useMemo(() => {
-    const weekDays = getCurrentWeekDates();
-    const weekIsoSet = new Set(weekDays.map((d) => d.iso));
+  const allDayGcal = useMemo(() => gcalEvents.filter((e) => e.is_all_day), [gcalEvents]);
+  const timedGcal = useMemo(
+    () =>
+      gcalEvents
+        .filter((e) => !e.is_all_day)
+        .map((e) => {
+          const sMin = parseHHMM(e.start_time) ?? START_HOUR * 60;
+          const rawEnd = parseHHMM(e.end_time) ?? sMin + 30;
+          const eMin = Math.max(sMin + 15, rawEnd);
+          return { ...e, sMin, eMin };
+        }),
+    [gcalEvents]
+  );
 
-    const hoursByDay = weekDays.map((d) => {
-      const mins = timeLogs.rows
-        .filter((l) => l.date === d.iso)
+  // Free working window calculation (08:00–20:00, or remaining from now if today)
+  const freeMinutesToday = useMemo(() => {
+    const workStart = 8 * 60;
+    const workEnd = 20 * 60;
+    let effectiveStart = workStart;
+    if (selectedDate === todayISO()) {
+      const now = new Date();
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+      effectiveStart = Math.max(workStart, Math.min(workEnd, nowMin));
+    }
+    const totalWindow = Math.max(0, workEnd - effectiveStart);
+    const busy = computeMergedBusyMinutes(
+      timedGcal.map((e) => [e.sMin, e.eMin]),
+      effectiveStart,
+      workEnd
+    );
+    return Math.max(0, totalWindow - busy);
+  }, [selectedDate, timedGcal]);
+
+  const dayFocusMin = useMemo(
+    () =>
+      timeLogs.rows
+        .filter((l) => getTimeLogDate(l) === selectedDate)
+        .reduce((acc, l) => acc + (Number(l.duration_min) || 0), 0),
+    [getTimeLogDate, selectedDate, timeLogs.rows]
+  );
+
+  // Current time red line position (when viewing today)
+  const nowMinutes = useMemo(() => {
+    if (selectedDate !== todayISO()) return null;
+    const d = new Date();
+    const m = d.getHours() * 60 + d.getMinutes();
+    if (m < START_HOUR * 60 || m > END_HOUR * 60) return null;
+    return m;
+  }, [selectedDate]);
+
+  // =================== WEEKLY ANALYTICS ===================
+  const weekly = useMemo(() => {
+    const thisWeek = getWeekDays(0);
+    const prevWeek = getWeekDays(-1);
+    const thisIsoSet = new Set(thisWeek.map((d) => d.iso));
+    const prevIsoSet = new Set(prevWeek.map((d) => d.iso));
+
+    const thisWeekLogs = timeLogs.rows.filter((l) => thisIsoSet.has(getTimeLogDate(l)));
+    const prevWeekLogs = timeLogs.rows.filter((l) => prevIsoSet.has(getTimeLogDate(l)));
+
+    const totalMin = thisWeekLogs.reduce((acc, l) => acc + (Number(l.duration_min) || 0), 0);
+    const prevTotalMin = prevWeekLogs.reduce((acc, l) => acc + (Number(l.duration_min) || 0), 0);
+    const totalHours = totalMin / 60;
+    const prevHours = prevTotalMin / 60;
+
+    const deltaPct =
+      prevTotalMin > 0
+        ? Math.round(((totalMin - prevTotalMin) / prevTotalMin) * 100)
+        : totalMin > 0
+          ? 100
+          : 0;
+
+    // Pace vs expected schedule for current day of week (Mon=1 .. Sun=7)
+    const jsDay = new Date().getDay();
+    const dayIndex = jsDay === 0 ? 7 : jsDay; // 1..7
+    const expectedHoursByToday = (weeklyTargetHours / 7) * dayIndex;
+    const paceDiffHours = +(totalHours - expectedHoursByToday).toFixed(1);
+
+    // Per-day bars (hours + completed tasks that day)
+    const dayData = thisWeek.map((d) => {
+      const mins = thisWeekLogs
+        .filter((l) => getTimeLogDate(l) === d.iso)
         .reduce((acc, l) => acc + (Number(l.duration_min) || 0), 0);
-      return { ...d, mins, hours: +(mins / 60).toFixed(1) };
+      const doneTasks = tasks.rows.filter(
+        (t) =>
+          (t.status === 'done' || t.status === 'completed') &&
+          t.due_date &&
+          t.due_date.slice(0, 10) === d.iso
+      ).length;
+      return {
+        ...d,
+        mins,
+        hours: +(mins / 60).toFixed(1),
+        doneTasks,
+      };
     });
 
-    const totalMins = hoursByDay.reduce((acc, d) => acc + d.mins, 0);
-    const totalHours = +(totalMins / 60).toFixed(1);
-    const maxDayHours = Math.max(4, ...hoursByDay.map((d) => d.hours));
+    const dailyNormHours = +(weeklyTargetHours / 5).toFixed(1);
+    const maxDayHours = Math.max(dailyNormHours, ...dayData.map((d) => d.hours), 2);
 
-    // Tasks plan vs actual for this week (tasks due this week, or fallback to all tasks)
-    const weekTasks = tasks.rows.filter((t) => t.due_date && weekIsoSet.has(t.due_date));
-    const scopeTasks = weekTasks.length > 0 ? weekTasks : tasks.rows;
-    const plannedTasksCount = scopeTasks.length;
-    const completedTasksCount = scopeTasks.filter(
+    // Project distribution with underlying time_logs for drill-down editing
+    const projectMap = new Map<string, { mins: number; logs: TimeLogRow[] }>();
+    for (const l of thisWeekLogs) {
+      const proj = (l.project || 'Focus').trim() || 'Focus';
+      const cur = projectMap.get(proj) ?? { mins: 0, logs: [] };
+      cur.mins += Number(l.duration_min) || 0;
+      cur.logs.push(l);
+      projectMap.set(proj, cur);
+    }
+    const projects = Array.from(projectMap.entries())
+      .sort((a, b) => b[1].mins - a[1].mins)
+      .map(([name, info], idx) => ({
+        name,
+        mins: info.mins,
+        logs: [...info.logs].sort((a, b) => (b.date || '').localeCompare(a.date || '')),
+        hours: +(info.mins / 60).toFixed(1),
+        pct: totalMin > 0 ? Math.round((info.mins / totalMin) * 100) : 0,
+        color: PROJECT_COLORS[idx % PROJECT_COLORS.length],
+      }));
+
+    // Tasks efficiency
+    const weekTasks = tasks.rows.filter((t) => t.due_date && thisIsoSet.has(t.due_date.slice(0, 10)));
+    const completedTasks = weekTasks.filter(
       (t) => t.status === 'done' || t.status === 'completed'
     ).length;
-    const taskCompletionPct =
-      plannedTasksCount > 0 ? Math.round((completedTasksCount / plannedTasksCount) * 100) : 0;
+    const totalTasks = weekTasks.length;
 
-    // Project distribution for this week
-    const projectMap = new Map<string, number>();
-    for (const l of timeLogs.rows) {
-      if (!weekIsoSet.has(l.date)) continue;
-      const p = l.project?.trim() || 'Focus';
-      projectMap.set(p, (projectMap.get(p) ?? 0) + (Number(l.duration_min) || 0));
-    }
-    const topProjects = Array.from(projectMap.entries())
-      .map(([name, mins]) => ({ name, mins }))
-      .sort((a, b) => b.mins - a.mins)
-      .slice(0, 5);
+    const avgSessionMin =
+      thisWeekLogs.length > 0 ? Math.round(totalMin / thisWeekLogs.length) : 0;
 
-    const hoursDelta = +(totalHours - weeklyTargetHours).toFixed(1);
-    const hoursPct = Math.min(100, Math.round((totalHours / Math.max(1, weeklyTargetHours)) * 100));
+    const bestDay = dayData.reduce(
+      (best, cur) => (cur.mins > best.mins ? cur : best),
+      dayData[0]
+    );
+
+    const pctTarget = Math.min(100, Math.round((totalHours / Math.max(1, weeklyTargetHours)) * 100));
 
     return {
-      hoursByDay,
-      totalMins,
-      totalHours,
+      thisWeek,
+      totalMin,
+      totalHours: +totalHours.toFixed(1),
+      prevHours: +prevHours.toFixed(1),
+      deltaPct,
+      hasPrevData: prevTotalMin > 0,
+      paceDiffHours,
+      dayData,
+      dailyNormHours,
       maxDayHours,
-      plannedTasksCount,
-      completedTasksCount,
-      taskCompletionPct,
-      topProjects,
-      hoursDelta,
-      hoursPct,
+      projects,
+      completedTasks,
+      totalTasks,
+      avgSessionMin,
+      bestDay,
+      pctTarget,
     };
-  }, [tasks.rows, timeLogs.rows, weeklyTargetHours]);
+  }, [getTimeLogDate, tasks.rows, timeLogs.rows, weeklyTargetHours]);
 
-  const handleAddTimelineBlock = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!summary.trim()) return;
-    haptic(10);
-    await dailyLog.upsert({
-      date: selectedDate,
-      start_time: startTime || null,
-      end_time: endTime || null,
-      category: category.trim() || 'Focus',
-      summary: summary.trim(),
-      mood,
-    });
-    setSummary('');
-    setAddingBlock(false);
+  const { notify } = useSync();
+  const goals = useTable('goals');
+
+  // Weekly Report: expandable projects + add/edit time_logs modal
+  const [expandedProject, setExpandedProject] = useState<string | null>(null);
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [editingLog, setEditingLog] = useState<TimeLogRow | null>(null);
+  const [logProject, setLogProject] = useState('');
+  const [logDurationMin, setLogDurationMin] = useState('60');
+  const [logDate, setLogDate] = useState(todayISO());
+  const [logNotes, setLogNotes] = useState('');
+
+  const [blockTaskId, setBlockTaskId] = useState<string>('');
+
+  const knownProjects = useMemo(() => {
+    const set = new Set<string>(['Ivanmedvedev.cz', 'BEbetter', 'Focus', 'Deep Work']);
+    for (const l of timeLogs.rows) {
+      if (l.project?.trim()) set.add(l.project.trim());
+    }
+    for (const t of tasks.rows) {
+      if (t.project?.trim()) set.add(t.project.trim());
+    }
+    for (const g of goals.rows) {
+      if (g.title?.trim()) set.add(g.title.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [goals.rows, tasks.rows, timeLogs.rows]);
+
+  const activeBlockTasks = useMemo(() => {
+    const open = tasks.rows.filter((t) => t.status !== 'done' && t.status !== 'completed');
+    const cleanProj = category.trim().toLowerCase();
+    if (!cleanProj || cleanProj === 'focus' || cleanProj === 'deep work') return open;
+    const matching = open.filter((t) => (t.project || '').trim().toLowerCase() === cleanProj);
+    return matching.length > 0 ? matching : open;
+  }, [category, tasks.rows]);
+
+  const openAddHoursModal = (presetProject?: string) => {
+    haptic(8);
+    setEditingLog(null);
+    setLogProject(presetProject || knownProjects[0] || 'Deep Work');
+    setLogDurationMin('60');
+    setLogDate(todayISO());
+    setLogNotes('');
+    setLogModalOpen(true);
   };
 
+  const openEditLogModal = (log: TimeLogRow) => {
+    haptic(8);
+    setEditingLog(log);
+    setLogProject(log.project || 'Focus');
+    setLogDurationMin(String(Number(log.duration_min) || 30));
+    setLogDate(getTimeLogDate(log) || todayISO());
+    setLogNotes(log.notes || '');
+    setLogModalOpen(true);
+  };
+
+  const handleSaveTimeLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const mins = Math.max(1, Math.round(Number(logDurationMin) || 0));
+    if (!mins) return;
+    haptic(12);
+    const cleanDate = logDate || todayISO();
+    const cleanProject = logProject.trim() || 'Focus';
+
+    if (editingLog) {
+      await timeLogs.upsert({
+        ...editingLog,
+        date: cleanDate,
+        project: cleanProject,
+        duration_min: mins,
+        notes: logNotes.trim() || null,
+      });
+      notify('Запись времени обновлена', 'success');
+    } else {
+      await timeLogs.upsert({
+        date: cleanDate,
+        project: cleanProject,
+        duration_min: mins,
+        notes: logNotes.trim() || null,
+        start_iso: `${cleanDate}T10:00:00.000Z`,
+      });
+      notify(`Добавлено ${formatMinutes(mins)} в «${cleanProject}»`, 'success');
+    }
+    setLogModalOpen(false);
+  };
+
+  const handleSaveTarget = (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = Math.max(5, Math.min(80, Math.round(Number(targetDraft) || 35)));
+    setWeeklyTargetHours(val);
+    setTargetDraft(String(val));
+    setEditingTarget(false);
+    try {
+      localStorage.setItem(WEEKLY_TARGET_KEY, String(val));
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const handleAddBlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const linkedTask = blockTaskId ? tasks.rows.find((t) => t.id === blockTaskId) ?? null : null;
+    const blockTitle = summary.trim() || linkedTask?.title || category.trim() || 'Рабочий блок';
+    const cleanProject = category.trim() || linkedTask?.project?.trim() || 'Focus';
+
+    const sMin = parseHHMM(startTime) ?? 9 * 60;
+    const eMinRaw = parseHHMM(endTime) ?? sMin + 60;
+    const durMin = Math.max(15, eMinRaw > sMin ? eMinRaw - sMin : 60);
+    const sLabel = startTime || '09:00';
+    const eLabel =
+      endTime && eMinRaw > sMin
+        ? endTime
+        : `${String(Math.min(23, Math.floor((sMin + durMin) / 60))).padStart(2, '0')}:${String(
+            (sMin + durMin) % 60
+          ).padStart(2, '0')}`;
+
+    const startIso = `${selectedDate}T${sLabel}:00.000Z`;
+    const endIso = `${selectedDate}T${eLabel}:00.000Z`;
+    const tlId = `tl_${crypto.randomUUID().slice(0, 12)}`;
+
+    haptic(10);
+    await Promise.all([
+      timeLogs.upsert({
+        id: tlId,
+        date: selectedDate,
+        project: cleanProject,
+        task_id: linkedTask?.id ?? null,
+        goal_id: linkedTask?.goal_id ?? null,
+        start_iso: startIso,
+        end_iso: endIso,
+        duration_min: durMin,
+        notes: blockTitle,
+      }),
+      dailyLog.upsert({
+        id: `dl_tl_${tlId}`,
+        date: selectedDate,
+        start_time: sLabel,
+        end_time: eLabel,
+        category: cleanProject,
+        summary: blockTitle,
+        mood: 4,
+      }),
+      linkedTask
+        ? tasks.upsert({
+            ...linkedTask,
+            total_min: (Number(linkedTask.total_min) || 0) + durMin,
+          })
+        : Promise.resolve(),
+    ]);
+
+    setSummary('');
+    setBlockTaskId('');
+    setAddingBlock(false);
+    notify(`Блок добавлен (${formatMinutes(durMin)} · ${cleanProject})`, 'success');
+  };
+
+  const handleDropOnHour = async (hour: number, e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOverHour(null);
+    const raw = e.dataTransfer.getData('application/x-bebetter-block');
+    if (!raw) return;
+    try {
+      const payload = JSON.parse(raw) as {
+        title?: string;
+        category?: string;
+        durationMin?: number;
+      };
+      if (!payload.title) return;
+      haptic(12);
+      const dur = Math.max(15, Math.min(240, Number(payload.durationMin) || 45));
+      const startTotalMin = hour * 60;
+      const endTotalMin = Math.min(23 * 60 + 55, startTotalMin + dur);
+      const fmt = (m: number) =>
+        `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
+      await dailyLog.upsert({
+        date: selectedDate,
+        start_time: fmt(startTotalMin),
+        end_time: fmt(endTotalMin),
+        category: payload.category || 'Focus',
+        summary: payload.title,
+        mood: 4,
+      });
+    } catch {
+      // Ignore invalid payload
+    }
+  };
+
+  const hoveredDay = weekly.dayData.find((d) => d.iso === hoveredDayIso) ?? null;
+
   return (
-    <Card delay={0.18}>
-      <SectionLabel
-        action={
+    <Card delay={0.08} className="overflow-hidden p-4 sm:p-5">
+      {/* Header & Tabs */}
+      {!hideTabSwitcher && (
+        <div className="mb-4 flex items-center justify-between gap-2">
           <div className="inline-grid grid-cols-2 gap-1 rounded-xl bg-subtle p-0.5">
             {(
               [
-                { id: 'timeline', label: 'Timeline дня' },
-                { id: 'weekly', label: 'Итоги недели' },
+                { id: 'timeline', label: 'План дня' },
+                { id: 'weekly', label: 'Отчёт недели' },
               ] as const
             ).map((item) => {
               const active = tab === item.id;
@@ -249,10 +740,10 @@ export function DayTimelineAndWeekly() {
                   type="button"
                   onClick={() => {
                     haptic(10);
-                    setTab(item.id);
+                    setInternalTab(item.id);
                   }}
                   className={cn(
-                    'relative rounded-lg px-3 py-1 text-[11px] font-medium transition-colors',
+                    'relative whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
                     active ? 'text-ink' : 'text-secondary hover:text-ink'
                   )}
                 >
@@ -268,38 +759,50 @@ export function DayTimelineAndWeekly() {
               );
             })}
           </div>
-        }
-      >
-        {tab === 'timeline' ? 'Хронология дня' : 'Итоги недели'}
-      </SectionLabel>
+
+          {tab === 'timeline' && (
+            <button
+              type="button"
+              onClick={() => {
+                haptic(8);
+                setAddingBlock((v) => !v);
+              }}
+              className="inline-flex items-center gap-1 rounded-xl bg-subtle px-2.5 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-ink hover:text-canvas"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Блок</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {tab === 'timeline' ? (
-        <div className="space-y-5">
-          {/* Date navigation & Quick Add */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5">
+        <div className="space-y-3.5">
+          {/* Date switcher + Free window KPI */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-canvas px-3 py-2 ring-1 ring-hairline">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => {
-                  haptic(10);
+                  haptic(8);
                   setSelectedDate((d) => shiftDate(d, -1));
                 }}
                 aria-label="Предыдущий день"
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-subtle text-secondary hover:text-ink"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-secondary hover:bg-subtle hover:text-ink"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
-              <span className="min-w-[104px] text-center font-mono text-xs font-medium text-ink">
-                {selectedDate}
+              <span className="min-w-[84px] text-center font-mono text-xs font-medium text-ink tabular-nums">
+                {formatDateDMY(selectedDate)}
               </span>
               <button
                 type="button"
                 onClick={() => {
-                  haptic(10);
+                  haptic(8);
                   setSelectedDate((d) => shiftDate(d, 1));
                 }}
                 aria-label="Следующий день"
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-subtle text-secondary hover:text-ink"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-secondary hover:bg-subtle hover:text-ink"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -307,382 +810,804 @@ export function DayTimelineAndWeekly() {
                 <button
                   type="button"
                   onClick={() => setSelectedDate(todayISO())}
-                  className="ml-1 rounded-pill bg-subtle px-2.5 py-1 text-[11px] text-secondary hover:text-ink"
+                  className="ml-1 rounded-lg bg-subtle px-2 py-0.5 text-[10px] font-medium text-secondary hover:text-ink"
                 >
                   Сегодня
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-xs text-secondary">
-                Фокус: <strong className="text-ink">{formatMinutes(dayTotalMin)}</strong>
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary tabular-nums">
+                <Clock className="h-3 w-3 text-sky-400" />
+                Свободно:{' '}
+                <strong className="text-ink">{formatMinutes(freeMinutesToday)}</strong>
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  haptic(10);
-                  setAddingBlock((v) => !v);
-                }}
-                className="inline-flex items-center gap-1 rounded-pill bg-subtle px-3 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-ink hover:text-canvas"
-              >
-                <Plus className="h-3 w-3" />
-                <span>Блок</span>
-              </button>
+              {gcalConfigured && (
+                <button
+                  type="button"
+                  onClick={() => void loadCalendarEvents(selectedDate, true)}
+                  title="Обновить Google Calendar"
+                  className="flex h-6 w-6 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+                >
+                  <RefreshCw className={cn('h-3 w-3', gcalLoading && 'animate-spin')} />
+                </button>
+              )}
             </div>
           </div>
 
+          {/* Two-Column Header: Plan (GCal) | Fact (Focus) + subtle Connect GCal */}
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-[2.75rem_1fr_1fr] items-center gap-1 px-0.5 text-[11px] text-muted">
+              <span />
+              <div className="flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-sky-400" />
+                <span className="font-medium text-secondary">План (GCal)</span>
+                {!gcalConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => setGcalHintOpen((v) => !v)}
+                    className="rounded-md bg-sky-500/12 px-1.5 py-0.5 font-mono text-[9px] text-sky-400 transition-colors hover:bg-sky-500/20"
+                  >
+                    Подключить GCal
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-1.5 pl-1.5">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-accent" />
+                  <span className="font-medium text-secondary">
+                    Факт ({formatMinutes(dayFocusMin)})
+                  </span>
+                </span>
+                {hideTabSwitcher && (
+                  <button
+                    type="button"
+                    onClick={() => setAddingBlock((v) => !v)}
+                    className="inline-flex items-center gap-0.5 rounded-lg bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Блок</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {gcalHintOpen && !gcalConfigured && (
+              <div className="rounded-xl border border-sky-400/25 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
+                Добавь секрет <code className="font-mono text-white">GCAL_ICS_URL</code> (секретный iCal-адрес из настроек Google Calendar) в Cloudflare Worker <code className="font-mono text-white">bebetter</code>.
+              </div>
+            )}
+          </div>
+
+          {/* Add Manual Block Form (strict 24h HH:MM + Project & Task picker) */}
           {addingBlock && (
             <form
-              onSubmit={handleAddTimelineBlock}
-              className="grid grid-cols-2 gap-2.5 rounded-2xl bg-subtle/60 p-3.5 sm:grid-cols-12"
+              onSubmit={handleAddBlock}
+              className="space-y-2.5 rounded-2xl border border-hairline bg-canvas p-3"
             >
-              <input
-                type="time"
-                value={startTime}
-                onChange={(e) => setStartTime(e.target.value)}
-                className="rounded-xl bg-surface px-2.5 py-2 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
-              />
-              <input
-                type="time"
-                value={endTime}
-                onChange={(e) => setEndTime(e.target.value)}
-                className="rounded-xl bg-surface px-2.5 py-2 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
-              />
-              <input
-                type="text"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                placeholder="Категория"
-                className="rounded-xl bg-surface px-3 py-2 text-xs text-ink focus:outline-none sm:col-span-2"
-              />
-              <input
-                autoFocus
-                type="text"
-                value={summary}
-                onChange={(e) => setSummary(e.target.value)}
-                placeholder="Чем занимался..."
-                className="col-span-2 rounded-xl bg-surface px-3 py-2 text-xs text-ink focus:outline-none sm:col-span-4"
-              />
-              <button
-                type="submit"
-                className="col-span-2 rounded-xl bg-ink py-2 text-xs font-medium text-canvas sm:col-span-2"
-              >
-                Добавить
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block font-mono text-[9.5px] uppercase text-muted">
+                    Начало (24ч)
+                  </label>
+                  <select
+                    value={TIME_SLOTS_24H.includes(startTime) ? startTime : '09:00'}
+                    onChange={(e) => setStartTime(e.target.value)}
+                    className="w-full rounded-xl bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none"
+                  >
+                    {TIME_SLOTS_24H.map((slot) => (
+                      <option key={`s-${slot}`} value={slot}>
+                        {slot}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[9.5px] uppercase text-muted">
+                    Конец (24ч)
+                  </label>
+                  <select
+                    value={TIME_SLOTS_24H.includes(endTime) ? endTime : '10:30'}
+                    onChange={(e) => setEndTime(e.target.value)}
+                    className="w-full rounded-xl bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none"
+                  >
+                    {TIME_SLOTS_24H.map((slot) => (
+                      <option key={`e-${slot}`} value={slot}>
+                        {slot}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block font-mono text-[9.5px] uppercase text-muted">
+                    Проект
+                  </label>
+                  <select
+                    value={knownProjects.includes(category) ? category : knownProjects[0] || 'Focus'}
+                    onChange={(e) => {
+                      setCategory(e.target.value);
+                      setBlockTaskId('');
+                    }}
+                    className="w-full rounded-xl bg-surface px-2.5 py-1.5 text-xs text-ink focus:outline-none"
+                  >
+                    {knownProjects.map((proj) => (
+                      <option key={proj} value={proj}>
+                        {proj}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[9.5px] uppercase text-muted">
+                    Задача (опц.)
+                  </label>
+                  <select
+                    value={blockTaskId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setBlockTaskId(id);
+                      const picked = activeBlockTasks.find((t) => t.id === id);
+                      if (picked && !summary.trim()) {
+                        setSummary(picked.title);
+                      }
+                    }}
+                    className="w-full rounded-xl bg-surface px-2.5 py-1.5 text-xs text-ink focus:outline-none"
+                  >
+                    <option value="">Без привязки к задаче</option>
+                    {activeBlockTasks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={summary}
+                  onChange={(e) => setSummary(e.target.value)}
+                  placeholder="Описание рабочего блока…"
+                  className="flex-1 rounded-xl bg-surface px-3 py-1.5 text-xs text-ink placeholder:text-muted focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-fg"
+                >
+                  Сохранить
+                </button>
+              </div>
             </form>
           )}
 
-          {/* Visual Vertical Time Scale (07:00 – 23:00) */}
-          <div className="relative overflow-hidden rounded-2xl bg-subtle/35 p-4">
+          {/* All-day Google Calendar Events */}
+          {allDayGcal.length > 0 && (
+            <div className="space-y-1">
+              {allDayGcal.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border-l-[3px] border-sky-400 bg-sky-500/10 px-3 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Calendar className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                    <span className="truncate font-medium text-ink">{ev.title}</span>
+                    <span className="shrink-0 font-mono text-[10px] text-sky-400">весь день</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => startTimer({ project: ev.title, notes: ev.title })}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-2 py-0.5 text-[10px] font-medium text-sky-300 hover:bg-sky-500/30"
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                    Фокус
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 07:00 – 23:00 Compact 2-Column Hourly Grid (32px/hour) */}
+          <div className="max-h-[530px] overflow-y-auto pr-1">
             <div
-              className="relative"
+              className="relative select-none"
               style={{ height: `${TOTAL_HOURS * HOUR_HEIGHT}px` }}
             >
-              {/* Hour ruler lines */}
-              {Array.from({ length: TOTAL_HOURS + 1 }).map((_, idx) => {
-                const hour = START_HOUR + idx;
-                const top = idx * HOUR_HEIGHT;
+              {/* Subtle vertical lane separator between Plan (left) and Fact (right) */}
+              <div className="pointer-events-none absolute inset-y-0 left-[calc(2.75rem+(100%-2.75rem)/2)] w-px bg-black/[0.05] dark:bg-white/[0.04]" />
+
+              {/* Hour Slots (Drop Targets) */}
+              {Array.from({ length: TOTAL_HOURS }).map((_, i) => {
+                const hour = START_HOUR + i;
+                const isDragOver = dragOverHour === hour;
                 return (
                   <div
                     key={hour}
-                    style={{ top: `${top}px` }}
-                    className="absolute inset-x-0 flex items-center gap-3"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (dragOverHour !== hour) setDragOverHour(hour);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverHour === hour) setDragOverHour(null);
+                    }}
+                    onDrop={(e) => void handleDropOnHour(hour, e)}
+                    className={cn(
+                      'absolute inset-x-0 flex items-start border-t border-black/[0.05] transition-colors dark:border-white/[0.04]',
+                      isDragOver && 'bg-accent/10'
+                    )}
+                    style={{ top: `${i * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
                   >
-                    <span className="w-10 shrink-0 -translate-y-1/2 font-mono text-[10px] text-muted">
+                    <span className="w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono text-[10px] text-zinc-400 tabular-nums dark:text-zinc-600">
                       {String(hour).padStart(2, '0')}:00
                     </span>
-                    <div className="h-px flex-1 bg-hairline" />
+                    <div className="h-full flex-1" />
                   </div>
                 );
               })}
 
-              {/* Positioned Activity Blocks */}
-              <div className="absolute inset-y-0 left-12 right-0">
-                {timedBlocks.length === 0 ? (
-                  <div className="flex h-full items-center justify-center text-center text-xs text-muted">
-                    На {selectedDate} пока нет временных блоков.
-                    <br />
-                    Добавьте блок, запустите таймер или используйте «AI-разбор дня» (+).
-                  </div>
-                ) : (
-                  timedBlocks.map((block) => {
-                    const start = Math.max(
-                      START_HOUR * 60,
-                      Math.min(END_HOUR * 60 - 15, block.startMin ?? START_HOUR * 60)
-                    );
-                    const rawEnd = block.endMin ?? start + Math.max(30, block.durationMin);
-                    const end = Math.max(start + 25, Math.min(END_HOUR * 60, rawEnd));
+              {/* Delicate Current Time Indicator */}
+              {nowMinutes !== null && (
+                <div
+                  className="pointer-events-none absolute left-11 right-0 z-20 flex items-center"
+                  style={{
+                    top: `${((nowMinutes - START_HOUR * 60) / 60) * HOUR_HEIGHT}px`,
+                  }}
+                >
+                  <span className="h-1.5 w-1.5 -translate-x-1 rounded-full bg-rose-500/90" />
+                  <div className="h-px flex-1 bg-rose-500/65" />
+                </div>
+              )}
 
-                    const topPx = ((start - START_HOUR * 60) / 60) * HOUR_HEIGHT;
-                    const heightPx = Math.max(32, ((end - start) / 60) * HOUR_HEIGHT - 3);
+              {/* Left Lane: Google Calendar Events (Plan / Meetings) */}
+              {timedGcal.map((ev) => {
+                const startClamped = Math.max(START_HOUR * 60, ev.sMin);
+                const endClamped = Math.min(END_HOUR * 60, Math.max(startClamped + 20, ev.eMin));
+                if (endClamped <= START_HOUR * 60 || startClamped >= END_HOUR * 60) return null;
+                const topPx = ((startClamped - START_HOUR * 60) / 60) * HOUR_HEIGHT;
+                const heightPx = Math.max(22, ((endClamped - startClamped) / 60) * HOUR_HEIGHT);
 
-                    const isTimeLog = block.source === 'time_logs';
-
-                    return (
-                      <motion.div
-                        key={`${block.source}-${block.id}`}
-                        initial={{ opacity: 0, scale: 0.98 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        transition={springSnappy}
-                        style={{ top: `${topPx}px`, height: `${heightPx}px` }}
-                        className={cn(
-                          'group absolute inset-x-1 flex items-start justify-between gap-2 overflow-hidden rounded-xl px-3 py-1.5 shadow-gallery',
-                          isTimeLog
-                            ? 'bg-ink text-canvas'
-                            : 'bg-surface text-ink ring-1 ring-hairline'
-                        )}
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={cn(
-                              'h-2 w-2 shrink-0 rounded-full',
-                              isTimeLog ? 'bg-accent' : 'bg-ink/40 dark:bg-white/40'
-                            )}
-                          />
-                          <div className="min-w-0 truncate">
-                            <span className="truncate text-xs font-medium">{block.title}</span>
-                            <span
-                              className={cn(
-                                'ml-2 font-mono text-[10px]',
-                                isTimeLog ? 'text-canvas/65' : 'text-muted'
-                              )}
-                            >
-                              {block.startLabel}
-                              {block.endLabel ? `–${block.endLabel}` : ''}
-                            </span>
-                          </div>
+                return (
+                  <div
+                    key={ev.id}
+                    className="group absolute left-11 right-[calc((100%-2.75rem)/2+3px)] z-10 overflow-hidden rounded-lg border-l-[3px] border-sky-400 bg-sky-500/12 px-2 py-0.5 backdrop-blur-sm transition-colors hover:bg-sky-500/20"
+                    style={{ top: `${topPx + 1}px`, height: `${heightPx - 2}px` }}
+                  >
+                    <div className="flex items-start justify-between gap-1">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <Calendar className="h-2.5 w-2.5 shrink-0 text-sky-400" />
+                          <span className="truncate text-[11px] font-medium text-ink">
+                            {ev.title}
+                          </span>
                         </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <span
-                            className={cn(
-                              'font-mono text-[10px]',
-                              isTimeLog ? 'text-canvas/75' : 'text-secondary'
+                        {heightPx >= 32 && (
+                          <div className="flex items-center gap-1 font-mono text-[9px] text-sky-300/90 tabular-nums">
+                            <span>
+                              {ev.start_time}–{ev.end_time}
+                            </span>
+                            {ev.location && (
+                              <span className="inline-flex items-center gap-0.5 truncate text-muted">
+                                <MapPin className="h-2 w-2 shrink-0" />
+                                <span className="truncate">{ev.location}</span>
+                              </span>
                             )}
-                          >
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptic(10);
+                          startTimer({ project: ev.title, notes: ev.title });
+                        }}
+                        title="Запустить фокус по встрече"
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-sky-500/20 text-sky-300 opacity-85 hover:bg-sky-500/35 group-hover:opacity-100"
+                      >
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Right Lane: Fact / Focus Blocks (time_logs & daily_log) */}
+              {scheduledFactBlocks.map((block) => {
+                const startClamped = Math.max(START_HOUR * 60, block.startMin ?? START_HOUR * 60);
+                const endClamped = Math.min(
+                  END_HOUR * 60,
+                  Math.max(startClamped + 20, block.endMin ?? startClamped + 30)
+                );
+                if (endClamped <= START_HOUR * 60 || startClamped >= END_HOUR * 60) return null;
+                const topPx = ((startClamped - START_HOUR * 60) / 60) * HOUR_HEIGHT;
+                const heightPx = Math.max(22, ((endClamped - startClamped) / 60) * HOUR_HEIGHT);
+
+                return (
+                  <div
+                    key={`${block.source}-${block.id}`}
+                    className="group absolute left-[calc(2.75rem+(100%-2.75rem)/2+3px)] right-0.5 z-10 overflow-hidden rounded-lg border-l-[3px] border-accent bg-accent/14 px-2 py-0.5 transition-colors hover:bg-accent/20"
+                    style={{ top: `${topPx + 1}px`, height: `${heightPx - 2}px` }}
+                  >
+                    <div className="flex items-start justify-between gap-1">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <span className="truncate text-[11px] font-medium text-ink">
+                            {block.title}
+                          </span>
+                          <span className="shrink-0 rounded bg-accent/20 px-1 font-mono text-[9px] font-medium text-accent tabular-nums">
                             {formatMinutes(block.durationMin)}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              haptic(10);
-                              if (isTimeLog) void timeLogs.remove(block.id);
-                              else void dailyLog.remove(block.id);
-                            }}
-                            aria-label="Удалить блок"
-                            className="opacity-0 transition-opacity hover:text-accent group-hover:opacity-100"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
                         </div>
-                      </motion.div>
-                    );
-                  })
-                )}
-              </div>
+                        {heightPx >= 32 && (
+                          <div className="flex items-center gap-1 font-mono text-[9px] text-secondary tabular-nums">
+                            <span>
+                              {block.startLabel}–{block.endLabel}
+                            </span>
+                            <span>·</span>
+                            <span className="truncate">{block.category}</span>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptic(10);
+                          if (block.source === 'daily_log') {
+                            void dailyLog.remove(block.id);
+                          } else {
+                            void timeLogs.remove(block.id);
+                          }
+                        }}
+                        aria-label="Удалить блок"
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity hover:text-rose-500 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          {/* Untimed records for the selected day */}
-          {untimedBlocks.length > 0 && (
-            <div className="space-y-1.5">
+          {/* Unscheduled Fact Blocks */}
+          {unscheduledFactBlocks.length > 0 && (
+            <div className="space-y-1.5 border-t border-hairline pt-2.5">
               <div className="font-mono text-[10px] uppercase tracking-wider text-muted">
-                Без привязки ко времени ({untimedBlocks.length})
+                Без времени
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {untimedBlocks.map((b) => (
-                  <div
-                    key={`${b.source}-${b.id}`}
-                    className="flex items-center justify-between gap-2 rounded-xl bg-subtle/60 px-3 py-2 text-xs"
-                  >
-                    <span className="truncate text-ink">{b.title}</span>
-                    <span className="shrink-0 font-mono text-[11px] text-secondary">
-                      {formatMinutes(b.durationMin)}
-                    </span>
-                  </div>
-                ))}
-              </div>
+              {unscheduledFactBlocks.map((b) => (
+                <div
+                  key={`${b.source}-${b.id}`}
+                  className="flex items-center justify-between gap-2 rounded-xl border-l-[3px] border-accent bg-accent/10 px-3 py-1.5 text-xs"
+                >
+                  <span className="truncate text-ink">{b.title}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-accent tabular-nums">
+                    {formatMinutes(b.durationMin)}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
         </div>
       ) : (
-        /* WEEKLY SUMMARY TAB: Worked Hours, Closed Tasks, Plan vs Actual */
-        <div className="space-y-6">
-          {/* KPI Strip */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="rounded-2xl bg-subtle/55 p-4">
-              <div className="text-[11px] uppercase tracking-[0.12em] text-muted">
-                Отработано за неделю
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="font-mono text-3xl font-medium text-ink">
-                  {weeklyStats.totalHours}h
+        /* =================== EXECUTIVE WEEKLY REPORT =================== */
+        <div className="space-y-5">
+          {/* Quick Action Header: + Добавить часы */}
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[10px] uppercase tracking-wider text-muted">
+              Сводка текущей недели
+            </span>
+            <button
+              type="button"
+              onClick={() => openAddHoursModal()}
+              className="inline-flex items-center gap-1 rounded-xl bg-accent px-2.5 py-1.5 text-[11px] font-semibold text-accent-fg shadow-gallery transition-opacity hover:opacity-95"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Добавить часы</span>
+            </button>
+          </div>
+
+          {/* 1. Plan vs Fact Progress Bar + Pace + Delta vs Previous Week */}
+          <div className="rounded-2xl border border-hairline bg-canvas p-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex items-baseline gap-1.5 whitespace-nowrap">
+                <span className="font-mono text-2xl font-semibold text-ink tabular-nums">
+                  {weekly.totalHours}h
                 </span>
-                <span className="font-mono text-xs text-muted">
-                  / план {weeklyTargetHours}h
-                </span>
+                <span className="font-mono text-xs text-muted">/</span>
+                {editingTarget ? (
+                  <form onSubmit={handleSaveTarget} className="inline-flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={5}
+                      max={80}
+                      value={targetDraft}
+                      onChange={(e) => setTargetDraft(e.target.value)}
+                      autoFocus
+                      className="w-14 rounded-lg bg-surface px-2 py-0.5 font-mono text-xs text-ink ring-1 ring-accent focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="Сохранить цель часов"
+                      className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent text-accent-fg"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTargetDraft(String(weeklyTargetHours));
+                      setEditingTarget(true);
+                    }}
+                    title="Изменить недельную норму часов"
+                    className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 font-mono text-sm font-medium text-secondary transition-colors hover:bg-subtle hover:text-ink tabular-nums"
+                  >
+                    <span>{weeklyTargetHours}h</span>
+                    <Pencil className="h-2.5 w-2.5 text-muted" />
+                  </button>
+                )}
               </div>
-              <div className="mt-2 flex items-center gap-2 font-mono text-[11px]">
-                <span
-                  className={
-                    weeklyStats.hoursDelta >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-accent'
-                  }
-                >
-                  {weeklyStats.hoursDelta >= 0
-                    ? `+${weeklyStats.hoursDelta}h к плану`
-                    : `${weeklyStats.hoursDelta}h от плана`}
-                </span>
-              </div>
+
+              <span className="whitespace-nowrap font-mono text-xs font-semibold text-accent tabular-nums">
+                {weekly.pctTarget}%
+              </span>
             </div>
 
-            <div className="rounded-2xl bg-subtle/55 p-4">
-              <div className="text-[11px] uppercase tracking-[0.12em] text-muted">
-                Закрыто задач
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="font-mono text-3xl font-medium text-ink">
-                  {weeklyStats.completedTasksCount}
-                </span>
-                <span className="font-mono text-xs text-muted">
-                  / {weeklyStats.plannedTasksCount} в плане
-                </span>
-              </div>
-              <div className="mt-2 font-mono text-[11px] text-secondary">
-                Выполнение: {weeklyStats.taskCompletionPct}%
-              </div>
-            </div>
-
-            <div className="rounded-2xl bg-subtle/55 p-4">
-              <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.12em] text-muted">
-                <span>Цель часов / нед</span>
-                <span className="font-mono text-ink">{weeklyTargetHours}h</span>
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={60}
-                step={5}
-                value={weeklyTargetHours}
-                onChange={(e) => updateWeeklyTarget(Number(e.target.value))}
-                className="mt-4 w-full accent-[var(--accent)]"
+            {/* Unified Horizontal Progress Bar */}
+            <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-subtle">
+              <motion.div
+                className="h-full rounded-full bg-accent"
+                initial={{ width: 0 }}
+                animate={{ width: `${weekly.pctTarget}%` }}
+                transition={{ duration: 0.45 }}
               />
-              <div className="mt-2 font-mono text-[11px] text-secondary">
-                Прогресс плана: {weeklyStats.hoursPct}%
-              </div>
+            </div>
+
+            {/* Pace + Delta vs Previous Week */}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span
+                className={cn(
+                  'inline-flex items-center whitespace-nowrap rounded-lg px-2 py-0.5 font-mono font-medium tabular-nums',
+                  weekly.paceDiffHours >= 0
+                    ? 'bg-emerald-500/12 text-emerald-400'
+                    : 'bg-amber-500/12 text-amber-400'
+                )}
+              >
+                {weekly.paceDiffHours >= 0
+                  ? `+${weekly.paceDiffHours}h опережение`
+                  : `${weekly.paceDiffHours}h отставание`}
+              </span>
+              <span className="whitespace-nowrap font-mono text-secondary tabular-nums">
+                {weekly.hasPrevData
+                  ? `${weekly.deltaPct >= 0 ? '+' : ''}${weekly.deltaPct}% vs прошл. нед.`
+                  : 'Первая полная неделя'}
+              </span>
             </div>
           </div>
 
-          {/* 7-Day Hours Bar Chart */}
-          <div className="rounded-2xl bg-subtle/40 p-5">
-            <div className="mb-4 flex items-center justify-between">
-              <span className="font-mono text-[11px] uppercase tracking-wider text-muted">
-                Часы фокуса по дням (Пн–Вс)
+          {/* 2. Daily Focus Histogram (Mon–Sun) + Daily Norm Dashed Line */}
+          <div className="rounded-2xl border border-hairline bg-canvas p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-muted">
+                Фокус по дням (Пн–Вс)
               </span>
-              <span className="font-mono text-xs text-secondary">
-                {formatMinutes(weeklyStats.totalMins)}
+              <span className="whitespace-nowrap font-mono text-[10px] text-secondary tabular-nums">
+                {hoveredDay
+                  ? `${hoveredDay.label}: ${hoveredDay.hours}h · ${hoveredDay.doneTasks} задач`
+                  : `Норма ~${weekly.dailyNormHours}h/день`}
               </span>
             </div>
 
-            <div className="grid h-40 grid-cols-7 items-end gap-3">
-              {weeklyStats.hoursByDay.map((d) => {
-                const heightPct = Math.max(
-                  6,
-                  Math.round((d.hours / weeklyStats.maxDayHours) * 100)
-                );
+            <div className="relative flex h-32 items-end justify-between gap-1.5 pt-4">
+              {/* Daily Norm Dashed Line */}
+              <div
+                className="pointer-events-none absolute inset-x-0 border-t border-dashed border-accent/40"
+                style={{
+                  bottom: `${Math.min(92, (weekly.dailyNormHours / weekly.maxDayHours) * 100)}%`,
+                }}
+              />
+
+              {weekly.dayData.map((d) => {
+                const heightPct =
+                  d.hours > 0 ? Math.max(8, Math.round((d.hours / weekly.maxDayHours) * 100)) : 3;
                 const isToday = d.iso === todayISO();
+                const isHovered = hoveredDayIso === d.iso;
+
                 return (
-                  <div key={d.iso} className="flex h-full flex-col items-center justify-end gap-2">
-                    <span className="font-mono text-[10px] text-secondary">
-                      {d.hours > 0 ? `${d.hours}h` : '—'}
+                  <button
+                    key={d.iso}
+                    type="button"
+                    onMouseEnter={() => setHoveredDayIso(d.iso)}
+                    onMouseLeave={() => setHoveredDayIso(null)}
+                    onClick={() => setHoveredDayIso(isHovered ? null : d.iso)}
+                    className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5 focus:outline-none"
+                  >
+                    <span className="whitespace-nowrap font-mono text-[10px] text-muted tabular-nums">
+                      {d.hours > 0 ? `${d.hours}` : ''}
                     </span>
-                    <div className="flex h-24 w-full items-end justify-center">
-                      <motion.div
-                        initial={{ height: 0 }}
-                        animate={{ height: `${heightPct}%` }}
-                        transition={springSnappy}
+                    <div className="flex w-full flex-1 items-end justify-center">
+                      <div
                         className={cn(
-                          'w-full max-w-[32px] rounded-xl',
-                          isToday
-                            ? 'bg-accent'
-                            : d.hours > 0
-                              ? 'bg-ink'
-                              : 'bg-subtle'
+                          'w-full max-w-[26px] rounded-t-lg transition-all',
+                          d.hours > 0
+                            ? isToday
+                              ? 'bg-accent'
+                              : 'bg-accent/55 group-hover:bg-accent'
+                            : 'bg-subtle'
                         )}
+                        style={{ height: `${heightPct}%` }}
                       />
                     </div>
                     <span
                       className={cn(
-                        'font-mono text-[11px]',
+                        'whitespace-nowrap font-mono text-[10px]',
                         isToday ? 'font-semibold text-accent' : 'text-muted'
                       )}
                     >
                       {d.label}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Plan vs Actual Divergence & Project Breakdown */}
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-3 rounded-2xl bg-subtle/40 p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-muted">
-                Расхождение: План vs Факт
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-xs">
-                  <span className="text-secondary">Фокус-часы (факт / план)</span>
-                  <span className="font-mono text-ink">
-                    {weeklyStats.totalHours}h / {weeklyTargetHours}h
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-surface">
-                  <div
-                    style={{ width: `${weeklyStats.hoursPct}%` }}
-                    className="h-full rounded-full bg-accent"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5 pt-1">
-                <div className="flex justify-between text-xs">
-                  <span className="text-secondary">Задачи (закрыто / план)</span>
-                  <span className="font-mono text-ink">
-                    {weeklyStats.completedTasksCount} / {weeklyStats.plannedTasksCount}
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-surface">
-                  <div
-                    style={{ width: `${weeklyStats.taskCompletionPct}%` }}
-                    className="h-full rounded-full bg-ink"
-                  />
-                </div>
-              </div>
+          {/* 3. Project Distribution (Stacked Bar + Clean Table) */}
+          <div className="rounded-2xl border border-hairline bg-canvas p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-muted">
+                По проектам за неделю
+              </span>
+              <span className="whitespace-nowrap font-mono text-[10px] text-secondary tabular-nums">
+                {weekly.projects.length} проектов
+              </span>
             </div>
 
-            <div className="space-y-2.5 rounded-2xl bg-subtle/40 p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-muted">
-                Время по проектам
+            {weekly.projects.length === 0 ? (
+              <p className="py-3 text-center text-xs text-muted">
+                Нет сессий в time_logs за текущую неделю.
+              </p>
+            ) : (
+              <>
+                <div className="mb-3 flex h-2.5 w-full overflow-hidden rounded-full bg-subtle">
+                  {weekly.projects.map((p) => (
+                    <div
+                      key={p.name}
+                      style={{
+                        width: `${Math.max(4, p.pct)}%`,
+                        backgroundColor: p.color,
+                      }}
+                      title={`${p.name}: ${p.hours}h (${p.pct}%)`}
+                    />
+                  ))}
+                </div>
+                <div className="space-y-1.5">
+                  {weekly.projects.map((p) => {
+                    const isExpanded = expandedProject === p.name;
+                    return (
+                      <div key={p.name} className="rounded-xl border border-transparent bg-surface/40">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptic(6);
+                            setExpandedProject((cur) => (cur === p.name ? null : p.name));
+                          }}
+                          className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs transition-colors hover:bg-subtle/50 rounded-xl"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: p.color }}
+                            />
+                            <span className="truncate font-medium text-ink">{p.name}</span>
+                            <ChevronDown
+                              className={cn(
+                                'h-3 w-3 shrink-0 text-muted transition-transform',
+                                isExpanded && 'rotate-180'
+                              )}
+                            />
+                          </div>
+                          <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-secondary tabular-nums">
+                            {p.hours}h <span className="text-muted">({p.pct}%)</span>
+                          </span>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="space-y-1 border-t border-hairline/60 px-2 pb-2 pt-1.5">
+                            {p.logs.map((log) => (
+                              <div
+                                key={log.id}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-canvas px-2 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-ink">
+                                    {log.notes || p.name}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-muted">
+                                    {formatDateDMY(getTimeLogDate(log))} ·{' '}
+                                    {formatMinutes(Number(log.duration_min) || 0)}
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditLogModal(log)}
+                                    title="Редактировать запись"
+                                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-subtle hover:text-ink"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      haptic(8);
+                                      void timeLogs.remove(log.id);
+                                      notify('Запись времени удалена', 'neutral');
+                                    }}
+                                    title="Удалить запись"
+                                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-rose-500/15 hover:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => openAddHoursModal(p.name)}
+                              className="inline-flex items-center gap-1 px-1.5 pt-1 font-mono text-[10px] text-accent hover:underline"
+                            >
+                              <Plus className="h-2.5 w-2.5" />
+                              <span>Добавить время в {p.name}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* 4. Efficiency Metrics (3 non-wrapping tiles) */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-2xl border border-hairline bg-canvas p-3">
+              <div className="font-mono text-[10px] text-muted">Задачи</div>
+              <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-ink tabular-nums">
+                {weekly.completedTasks} / {weekly.totalTasks}
               </div>
-              {weeklyStats.topProjects.length === 0 ? (
-                <p className="py-3 text-xs text-muted">За эту неделю записей времени нет.</p>
-              ) : (
-                weeklyStats.topProjects.map((p) => (
-                  <div key={p.name} className="flex items-center justify-between text-xs">
-                    <span className="text-ink">{p.name}</span>
-                    <span className="font-mono text-secondary">{formatMinutes(p.mins)}</span>
-                  </div>
-                ))
-              )}
+            </div>
+            <div className="rounded-2xl border border-hairline bg-canvas p-3">
+              <div className="font-mono text-[10px] text-muted">Ср. сессия</div>
+              <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-ink tabular-nums">
+                {weekly.avgSessionMin} мин
+              </div>
+            </div>
+            <div className="rounded-2xl border border-hairline bg-canvas p-3">
+              <div className="font-mono text-[10px] text-muted">Пик недели</div>
+              <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-ink tabular-nums">
+                {weekly.bestDay && weekly.bestDay.hours > 0
+                  ? `${weekly.bestDay.label} · ${weekly.bestDay.hours}h`
+                  : '—'}
+              </div>
             </div>
           </div>
         </div>
       )}
+
+      {/* Modal: Add / Edit Time Log Entry */}
+      <BottomSheet open={logModalOpen} onClose={() => setLogModalOpen(false)} maxWidthClass="sm:max-w-md">
+        <form onSubmit={handleSaveTimeLog} className="space-y-3.5 bg-[#121214] p-5 text-xs text-white">
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-semibold">
+              {editingLog ? 'Редактировать запись времени' : 'Добавить отработанные часы'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setLogModalOpen(false)}
+              className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/10 text-white/80"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div>
+            <label className="mb-1 block font-mono text-[10px] uppercase text-white/55">
+              Проект / Цель
+            </label>
+            <input
+              type="text"
+              list="weekly-known-projects"
+              required
+              value={logProject}
+              onChange={(e) => setLogProject(e.target.value)}
+              placeholder="Выберите или введите название проекта"
+              className="w-full rounded-xl border border-white/10 bg-[#0B0B0D] px-3 py-2 text-xs text-white focus:outline-none"
+            />
+            <datalist id="weekly-known-projects">
+              {knownProjects.map((proj) => (
+                <option key={proj} value={proj} />
+              ))}
+            </datalist>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="mb-1 block font-mono text-[10px] uppercase text-white/55">
+                Длительность (мин)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={960}
+                required
+                value={logDurationMin}
+                onChange={(e) => setLogDurationMin(e.target.value)}
+                className="w-full rounded-xl border border-white/10 bg-[#0B0B0D] px-3 py-2 font-mono text-xs text-white focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block font-mono text-[10px] uppercase text-white/55">
+                Дата
+              </label>
+              <input
+                type="date"
+                required
+                value={logDate}
+                onChange={(e) => setLogDate(e.target.value)}
+                className="w-full rounded-xl border border-white/10 bg-[#0B0B0D] px-3 py-2 font-mono text-xs text-white focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block font-mono text-[10px] uppercase text-white/55">
+              Заметка (опционально)
+            </label>
+            <input
+              type="text"
+              value={logNotes}
+              onChange={(e) => setLogNotes(e.target.value)}
+              placeholder="Над чем работали…"
+              className="w-full rounded-xl border border-white/10 bg-[#0B0B0D] px-3 py-2 text-xs text-white focus:outline-none"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {editingLog ? (
+              <button
+                type="button"
+                onClick={() => {
+                  haptic(10);
+                  void timeLogs.remove(editingLog.id);
+                  setLogModalOpen(false);
+                  notify('Запись времени удалена', 'neutral');
+                }}
+                className="inline-flex items-center gap-1 rounded-pill px-3 py-2 text-xs text-rose-400 hover:bg-rose-500/10"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Удалить</span>
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <button
+              type="submit"
+              className="rounded-pill bg-orange-500 px-5 py-2 text-xs font-semibold text-white hover:bg-orange-400"
+            >
+              {editingLog ? 'Сохранить изменения' : 'Добавить в отчёт'}
+            </button>
+          </div>
+        </form>
+      </BottomSheet>
     </Card>
   );
 }

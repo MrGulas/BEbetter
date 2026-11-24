@@ -25,12 +25,12 @@ const config: Config = {
         mono: ['var(--font-jetbrains-mono)', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
       borderRadius: {
-        card: '16px',
+        card: '20px',
         pill: '9999px',
       },
       boxShadow: {
-        gallery: '0 1px 2px rgba(20, 20, 19, 0.04), 0 8px 24px rgba(20, 20, 19, 0.03)',
-        dock: '0 8px 32px rgba(0, 0, 0, 0.12)',
+        gallery: '0 1px 2px rgba(20, 20, 19, 0.03), 0 6px 20px rgba(20, 20, 19, 0.025)',
+        dock: '0 8px 32px rgba(0, 0, 0, 0.10)',
       },
     },
   },

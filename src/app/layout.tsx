@@ -7,6 +7,7 @@ import { TimerProvider } from '@/components/TimerProvider';
 import { PinGuard } from '@/components/PinGuard';
 import { AppShell } from '@/components/AppShell';
 import { PwaRegistrar } from '@/components/PwaRegistrar';
+import { SuccessFeedbackProvider } from '@/components/ui/ApplePayFeedback';
 
 const inter = Inter({
   subsets: ['latin', 'cyrillic'],
@@ -30,20 +31,25 @@ export const metadata: Metadata = {
     title: 'BEbetter',
   },
   icons: {
-    icon: '/icon.svg',
-    apple: '/icon.svg',
+    icon: [
+      { url: '/favicon.png', sizes: '64x64', type: 'image/png' },
+      { url: '/icon-192.png', sizes: '192x192', type: 'image/png' },
+    ],
+    shortcut: '/favicon.png',
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
   },
 };
 
 export const viewport: Viewport = {
   themeColor: [
     { media: '(prefers-color-scheme: light)', color: '#FAF9F6' },
-    { media: '(prefers-color-scheme: dark)', color: '#111111' },
+    { media: '(prefers-color-scheme: dark)', color: '#0D0D0E' },
   ],
   width: 'device-width',
   initialScale: 1,
   maximumScale: 1,
   viewportFit: 'cover',
+  interactiveWidget: 'resizes-content',
 };
 
 const themeInitScript = `
@@ -57,6 +63,42 @@ const themeInitScript = `
       document.documentElement.classList.remove('dark');
     }
   } catch (e) {}
+
+  // Auto-recover once from stale Next.js ChunkLoadError after a fresh deploy
+  function recoverFromStaleChunk() {
+    try {
+      var key = 'bebetter_chunk_reload_ts';
+      var last = Number(sessionStorage.getItem(key) || '0');
+      if (Date.now() - last < 15000) return;
+      sessionStorage.setItem(key, String(Date.now()));
+      if ('caches' in window) {
+        caches.keys().then(function(keys) {
+          return Promise.all(keys.map(function(k) { return caches.delete(k); }));
+        }).finally(function() {
+          window.location.reload();
+        });
+      } else {
+        window.location.reload();
+      }
+    } catch (e) {}
+  }
+
+  window.addEventListener('error', function(ev) {
+    var msg = (ev && ev.message) || '';
+    var target = ev && ev.target;
+    var src = target && (target.src || target.href) || '';
+    if (msg.indexOf('ChunkLoadError') !== -1 || msg.indexOf('Loading chunk') !== -1 || src.indexOf('/_next/static/') !== -1) {
+      recoverFromStaleChunk();
+    }
+  }, true);
+
+  window.addEventListener('unhandledrejection', function(ev) {
+    var reason = ev && ev.reason;
+    var msg = (reason && (reason.message || String(reason))) || '';
+    if (msg.indexOf('ChunkLoadError') !== -1 || msg.indexOf('Loading chunk') !== -1) {
+      recoverFromStaleChunk();
+    }
+  });
 })();
 `;
 
@@ -75,9 +117,11 @@ export default function RootLayout({
         <ThemeProvider>
           <SyncProvider>
             <TimerProvider>
-              <PinGuard>
-                <AppShell>{children}</AppShell>
-              </PinGuard>
+              <SuccessFeedbackProvider>
+                <PinGuard>
+                  <AppShell>{children}</AppShell>
+                </PinGuard>
+              </SuccessFeedbackProvider>
             </TimerProvider>
           </SyncProvider>
         </ThemeProvider>

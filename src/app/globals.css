@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: light;
   --bg-canvas: #FAF9F6;
   --bg-surface: #FFFFFF;
   --bg-subtle: #F2F0EB;
@@ -11,19 +12,20 @@
   --text-muted: #8E8D87;
   --accent: #E05A2B;
   --accent-fg: #FFFFFF;
-  --hairline: rgba(20, 20, 19, 0.07);
+  --hairline: rgba(20, 20, 19, 0.08);
 }
 
 .dark {
-  --bg-canvas: #111111;
-  --bg-surface: #1A1A1A;
-  --bg-subtle: #242423;
+  color-scheme: dark;
+  --bg-canvas: #0D0D0E;
+  --bg-surface: #171719;
+  --bg-subtle: #202023;
   --text-primary: #F4F4F2;
-  --text-secondary: #A3A39E;
-  --text-muted: #6E6E6A;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
   --accent: #F06838;
-  --accent-fg: #111111;
-  --hairline: rgba(244, 244, 242, 0.08);
+  --accent-fg: #0D0D0E;
+  --hairline: rgba(255, 255, 255, 0.10);
 }
 
 @layer base {
@@ -33,6 +35,7 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
@@ -40,10 +43,48 @@
     color: var(--text-primary);
     font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
     overflow-x: hidden;
+    overscroll-behavior-y: none;
   }
 
   .font-mono {
     font-variant-numeric: tabular-nums;
+  }
+
+  input,
+  textarea,
+  select {
+    color: var(--text-primary);
+  }
+}
+
+@layer utilities {
+  .surface-card {
+    background-color: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(20, 20, 19, 0.03), 0 6px 20px rgba(20, 20, 19, 0.025);
+    outline: 1px solid rgba(0, 0, 0, 0.04);
+    outline-offset: -1px;
+  }
+
+  .dark .surface-card {
+    box-shadow: none;
+    outline: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .safe-top {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
   }
 }
 
@@ -60,4 +101,47 @@
 ::-webkit-scrollbar-thumb {
   background: var(--hairline);
   border-radius: 9999px;
+}
+
+@keyframes focus-shimmer {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(220%);
+    opacity: 0.65;
+  }
+}
+
+.focus-edge-shimmer {
+  animation: focus-shimmer 3s ease-in-out infinite;
+}
+
+.focus-edge-glow {
+  box-shadow: 0 1px 12px rgba(249, 115, 22, 0.75);
+}
+
+/* Dark BEbetter styling for Leaflet zoom +/- controls */
+.leaflet-control-zoom {
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border-radius: 12px !important;
+  overflow: hidden !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45) !important;
+}
+.leaflet-control-zoom a {
+  background-color: rgba(18, 18, 20, 0.88) !important;
+  color: #f4f4f2 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  width: 30px !important;
+  height: 30px !important;
+  line-height: 28px !important;
+  font-size: 15px !important;
+}
+.leaflet-control-zoom a:hover {
+  background-color: #f06838 !important;
+  color: #ffffff !important;
 }

@@ -17,7 +17,7 @@ export function Card({ children, className, delay = 0 }: CardProps) {
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.32, delay, ease: easeGallery }}
-      className={cn('rounded-card bg-surface p-6 shadow-gallery', className)}
+      className={cn('surface-card rounded-card p-5 sm:p-6', className)}
     >
       {children}
     </motion.section>

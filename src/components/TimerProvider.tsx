@@ -1,15 +1,16 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { haptic } from '@/lib/haptics';
 import { optimisticUpsert, readCachedTable } from '@/lib/offline-store';
-import { formatMinutes, todayISO } from '@/lib/utils';
+import { formatMinutes, formatTime24, todayISO } from '@/lib/utils';
 import { useSync } from './SyncProvider';
 
 export type TimerMode = 'stopwatch' | 'pomodoro50';
 
 const POMODORO_50_SEC = 50 * 60;
 const STORAGE_KEY = 'bebetter_work_timer_v1';
+const FOCUS_D1_SETTING_ID = 'active_focus_json';
 
 export interface PersistedTimerState {
   isRunning: boolean;
@@ -20,7 +21,10 @@ export interface PersistedTimerState {
   project: string;
   taskId: string | null;
   taskTitle: string | null;
+  goalId: string | null;
+  goalTitle: string | null;
   notes: string;
+  updatedAt?: number;
 }
 
 const DEFAULT_STATE: PersistedTimerState = {
@@ -32,13 +36,50 @@ const DEFAULT_STATE: PersistedTimerState = {
   project: 'Focus',
   taskId: null,
   taskTitle: null,
+  goalId: null,
+  goalTitle: null,
   notes: '',
+  updatedAt: 0,
 };
+
+function pushActiveFocusToD1(next: PersistedTimerState) {
+  if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return;
+  }
+  const ts = next.updatedAt || Date.now();
+  const payload = {
+    isRunning: next.isRunning,
+    startIso: next.startTimestamp ? new Date(next.startTimestamp).toISOString() : null,
+    startTimestamp: next.startTimestamp,
+    accumulatedSec: Math.floor(next.accumulatedMs / 1000),
+    accumulatedMs: next.accumulatedMs,
+    sessionOriginIso: next.sessionOriginIso,
+    mode: next.mode,
+    project: next.project,
+    taskId: next.taskId,
+    taskTitle: next.taskTitle,
+    goalId: next.goalId,
+    goalTitle: next.goalTitle,
+    notes: next.notes,
+    updatedAt: ts,
+  };
+  void fetch('/api/db/ui_settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: FOCUS_D1_SETTING_ID,
+      value_json: JSON.stringify(payload),
+      updated_at: new Date(ts).toISOString(),
+    }),
+  }).catch(() => {});
+}
 
 export interface StartTimerInput {
   project?: string;
   taskId?: string | null;
   taskTitle?: string | null;
+  goalId?: string | null;
+  goalTitle?: string | null;
   notes?: string;
   mode?: TimerMode;
 }
@@ -49,6 +90,12 @@ interface TimerContextValue {
   displaySec: number;
   progressPct: number;
   isActive: boolean;
+  isModalOpen: boolean;
+  mobileDisplayMode: 'pill' | 'edge-line';
+  isTimerExpanded: boolean;
+  setMobileDisplayMode: (mode: 'pill' | 'edge-line') => void;
+  openModal: () => void;
+  closeModal: () => void;
   startTimer: (input?: StartTimerInput) => void;
   pauseTimer: () => void;
   resumeTimer: () => void;
@@ -57,7 +104,11 @@ interface TimerContextValue {
   discardTimer: () => void;
   setMode: (mode: TimerMode) => void;
   setProject: (project: string) => void;
-  setLinkedTask: (task: { id: string; title: string; project?: string | null } | null) => void;
+  setLinkedGoal: (goal: { id: string; title: string } | null) => void;
+  setLinkedTask: (
+    task: { id: string; title: string; project?: string | null; goal_id?: string | null } | null,
+    linkedGoalTitle?: string | null
+  ) => void;
   setNotes: (notes: string) => void;
 }
 
@@ -76,24 +127,94 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [now, setNow] = useState<number>(() => Date.now());
   const [pomodoroAlerted, setPomodoroAlerted] = useState(false);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const openModal = useCallback(() => setIsModalOpen(true), []);
+  const closeModal = useCallback(() => setIsModalOpen(false), []);
+  const stateRef = useRef<PersistedTimerState>(state);
+  stateRef.current = state;
 
-  // Restore startTimestamp & timer session from localStorage on boot
+  const pullActiveFocusFromD1 = useCallback(async () => {
+    if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/db/ui_settings?id=${FOCUS_D1_SETTING_ID}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        data?: Array<{ id: string; value_json?: string | null; updated_at?: string | null }>;
+      };
+      const row = json.data?.[0];
+      if (!row?.value_json) return;
+
+      const remote = JSON.parse(row.value_json) as Partial<PersistedTimerState> & {
+        startIso?: string | null;
+        accumulatedSec?: number;
+      };
+      const remoteUpdatedAt =
+        Number(remote.updatedAt) || (row.updated_at ? Date.parse(row.updated_at) : 0);
+      const localUpdatedAt = Number(stateRef.current.updatedAt) || 0;
+
+      if (remoteUpdatedAt > localUpdatedAt) {
+        const startTs =
+          remote.startTimestamp ??
+          (remote.startIso ? Date.parse(remote.startIso) : null);
+        const accMs =
+          remote.accumulatedMs != null
+            ? Number(remote.accumulatedMs)
+            : (Number(remote.accumulatedSec) || 0) * 1000;
+
+        setState({
+          ...DEFAULT_STATE,
+          isRunning: Boolean(remote.isRunning),
+          startTimestamp: remote.isRunning && startTs && !Number.isNaN(startTs) ? startTs : null,
+          accumulatedMs: Math.max(0, accMs),
+          sessionOriginIso: remote.sessionOriginIso ?? remote.startIso ?? null,
+          mode: remote.mode === 'pomodoro50' ? 'pomodoro50' : 'stopwatch',
+          project: remote.project || 'Focus',
+          taskId: remote.taskId ?? null,
+          taskTitle: remote.taskTitle ?? null,
+          goalId: remote.goalId ?? null,
+          goalTitle: remote.goalTitle ?? null,
+          notes: remote.notes ?? '',
+          updatedAt: remoteUpdatedAt,
+        });
+        setNow(Date.now());
+      }
+    } catch {
+      // Ignore transient offline errors
+    }
+  }, []);
+
+  // Restore startTimestamp & timer session from localStorage on boot, then sync from D1
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<PersistedTimerState>;
-        setState({
+        const restored = {
           ...DEFAULT_STATE,
           ...parsed,
-        });
+        };
+        stateRef.current = restored;
+        setState(restored);
       }
     } catch {
       // Ignore corrupt storage
     }
     setNow(Date.now());
     setHydrated(true);
-  }, []);
+    void pullActiveFocusFromD1();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullActiveFocusFromD1();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [pullActiveFocusFromD1]);
 
   // Persist every change immediately to localStorage (including startTimestamp)
   useEffect(() => {
@@ -149,15 +270,16 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     const ts = Date.now();
     setNow(ts);
     setState((prev) => {
-      const switchingTask =
-        input?.taskId !== undefined && input.taskId !== prev.taskId;
-      return {
+      const switchingContext =
+        (input?.taskId !== undefined && input.taskId !== prev.taskId) ||
+        (input?.goalId !== undefined && input.goalId !== prev.goalId);
+      const next: PersistedTimerState = {
         ...prev,
         isRunning: true,
         startTimestamp: ts,
-        accumulatedMs: switchingTask ? 0 : prev.accumulatedMs,
+        accumulatedMs: switchingContext ? 0 : prev.accumulatedMs,
         sessionOriginIso:
-          switchingTask || !prev.sessionOriginIso
+          switchingContext || !prev.sessionOriginIso
             ? new Date(ts).toISOString()
             : prev.sessionOriginIso,
         mode: input?.mode ?? prev.mode,
@@ -167,8 +289,13 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
             : prev.project,
         taskId: input?.taskId !== undefined ? input.taskId : prev.taskId,
         taskTitle: input?.taskTitle !== undefined ? input.taskTitle : prev.taskTitle,
+        goalId: input?.goalId !== undefined ? input.goalId : prev.goalId,
+        goalTitle: input?.goalTitle !== undefined ? input.goalTitle : prev.goalTitle,
         notes: input?.notes !== undefined ? input.notes : prev.notes,
+        updatedAt: ts,
       };
+      pushActiveFocusToD1(next);
+      return next;
     });
   }, []);
 
@@ -178,12 +305,15 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     setNow(ts);
     setState((prev) => {
       if (!prev.isRunning) return prev;
-      return {
+      const next: PersistedTimerState = {
         ...prev,
         isRunning: false,
         accumulatedMs: computeElapsedMs(prev, ts),
         startTimestamp: null,
+        updatedAt: ts,
       };
+      pushActiveFocusToD1(next);
+      return next;
     });
   }, []);
 
@@ -191,12 +321,17 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     haptic(10);
     const ts = Date.now();
     setNow(ts);
-    setState((prev) => ({
-      ...prev,
-      isRunning: true,
-      startTimestamp: ts,
-      sessionOriginIso: prev.sessionOriginIso || new Date(ts).toISOString(),
-    }));
+    setState((prev) => {
+      const next: PersistedTimerState = {
+        ...prev,
+        isRunning: true,
+        startTimestamp: ts,
+        sessionOriginIso: prev.sessionOriginIso || new Date(ts).toISOString(),
+        updatedAt: ts,
+      };
+      pushActiveFocusToD1(next);
+      return next;
+    });
   }, []);
 
   const toggleTimer = useCallback(() => {
@@ -214,34 +349,62 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     const durationMin = Math.max(1, Math.round(totalMs / 60000));
     const startIso = state.sessionOriginIso || new Date(endTs - totalMs).toISOString();
     const endIso = new Date(endTs).toISOString();
-    const project = state.project.trim() || 'Focus';
+    const project = state.project.trim() || state.goalTitle || 'Focus';
     const taskId = state.taskId;
-    const notes = state.notes.trim() || (state.taskTitle ? state.taskTitle : 'Focus session');
+    const goalId = state.goalId;
+    const notes =
+      state.notes.trim() ||
+      (state.taskTitle ? state.taskTitle : state.goalTitle ? `🎯 ${state.goalTitle}` : 'Focus session');
 
-    // Reset timer immediately for 0ms UI feel
-    setState((prev) => ({
-      ...DEFAULT_STATE,
-      mode: prev.mode,
-      project: prev.project,
-    }));
+    // Reset timer immediately for 0ms UI feel & sync stop to D1
+    setState((prev) => {
+      const next: PersistedTimerState = {
+        ...DEFAULT_STATE,
+        mode: prev.mode,
+        project: prev.project,
+        updatedAt: endTs,
+      };
+      pushActiveFocusToD1(next);
+      return next;
+    });
     setPomodoroAlerted(false);
 
-    // 1. Save into time_logs
+    const sessionDate = todayISO();
+    const timeLogId = crypto.randomUUID();
+
+    // 1. Save into time_logs (with task_id and goal_id)
     await optimisticUpsert('time_logs', {
-      date: todayISO(),
+      id: timeLogId,
+      date: sessionDate,
       project,
       task_id: taskId,
+      goal_id: goalId,
       start_iso: startIso,
       end_iso: endIso,
       duration_min: durationMin,
       notes,
     });
 
-    // 2. Add duration_min to linked task if present
+    // 2. Mirror into daily_log so timeline block persists cleanly across reloads and Sheets sync
+    await optimisticUpsert('daily_log', {
+      id: `dl_tl_${timeLogId}`,
+      date: sessionDate,
+      start_time: formatTime24(startIso),
+      end_time: formatTime24(endIso),
+      category: project,
+      summary: notes,
+      mood: 4,
+    });
+
+    // 3. Add duration_min to linked task if present
+    let resolvedGoalId = goalId;
     if (taskId) {
       const cachedTasks = await readCachedTable('tasks');
       const targetTask = cachedTasks.find((t) => t.id === taskId);
       if (targetTask) {
+        if (!resolvedGoalId && targetTask.goal_id) {
+          resolvedGoalId = targetTask.goal_id;
+        }
         const nextTotal = (Number(targetTask.total_min) || 0) + durationMin;
         await optimisticUpsert('tasks', {
           ...targetTask,
@@ -250,22 +413,54 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    // 4. Update linked goal progress if numeric time-based goal
+    if (resolvedGoalId) {
+      const cachedGoals = await readCachedTable('goals');
+      const targetGoal = cachedGoals.find((g) => g.id === resolvedGoalId);
+      if (targetGoal && targetGoal.progress_mode === 'numeric' && Number(targetGoal.target_value) > 0) {
+        const unit = (targetGoal.unit || '').trim().toLowerCase();
+        const isHours = unit === 'ч' || unit === 'h' || unit.startsWith('час') || unit.startsWith('hr');
+        const isMins = unit === 'м' || unit === 'мин' || unit.startsWith('min');
+        if (isHours || isMins) {
+          const delta = isHours ? +(durationMin / 60).toFixed(2) : durationMin;
+          const nextVal = +((Number(targetGoal.current_value) || 0) + delta).toFixed(2);
+          const nextPct = Math.min(
+            100,
+            Math.max(0, Math.round((nextVal / Number(targetGoal.target_value)) * 100))
+          );
+          await optimisticUpsert('goals', {
+            ...targetGoal,
+            current_value: nextVal,
+            progress: nextPct,
+          });
+        }
+      }
+    }
+
     notify(
       taskId
         ? `Сохранено ${formatMinutes(durationMin)} · добавлено к задаче`
-        : `Сохранено ${formatMinutes(durationMin)} в time_logs`,
+        : resolvedGoalId
+          ? `Сохранено ${formatMinutes(durationMin)} · привязано к цели`
+          : `Сохранено ${formatMinutes(durationMin)} в time_logs`,
       'success'
     );
   }, [notify, state]);
 
   const discardTimer = useCallback(() => {
     haptic(10);
+    const ts = Date.now();
     setPomodoroAlerted(false);
-    setState((prev) => ({
-      ...DEFAULT_STATE,
-      mode: prev.mode,
-      project: prev.project,
-    }));
+    setState((prev) => {
+      const next: PersistedTimerState = {
+        ...DEFAULT_STATE,
+        mode: prev.mode,
+        project: prev.project,
+        updatedAt: ts,
+      };
+      pushActiveFocusToD1(next);
+      return next;
+    });
   }, []);
 
   const setMode = useCallback((mode: TimerMode) => {
@@ -275,17 +470,43 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setProject = useCallback((project: string) => {
-    setState((prev) => ({ ...prev, project }));
+    setState((prev) => ({
+      ...prev,
+      project: project.trim() || 'Focus',
+      taskId: null,
+      taskTitle: null,
+      goalId: null,
+      goalTitle: null,
+    }));
+  }, []);
+
+  const setLinkedGoal = useCallback((goal: { id: string; title: string } | null) => {
+    haptic(10);
+    setState((prev) => ({
+      ...prev,
+      goalId: goal ? goal.id : null,
+      goalTitle: goal ? goal.title : null,
+      taskId: null,
+      taskTitle: null,
+      project: goal ? goal.title : prev.project,
+    }));
   }, []);
 
   const setLinkedTask = useCallback(
-    (task: { id: string; title: string; project?: string | null } | null) => {
+    (
+      task: { id: string; title: string; project?: string | null; goal_id?: string | null } | null,
+      linkedGoalTitle?: string | null
+    ) => {
       haptic(10);
       setState((prev) => ({
         ...prev,
         taskId: task ? task.id : null,
         taskTitle: task ? task.title : null,
-        project: task?.project?.trim() ? task.project.trim() : prev.project,
+        goalId: task?.goal_id ?? null,
+        goalTitle: task?.goal_id ? (linkedGoalTitle ?? prev.goalTitle) : null,
+        project: task?.project?.trim()
+          ? task.project.trim()
+          : linkedGoalTitle || prev.project,
       }));
     },
     []
@@ -295,6 +516,30 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, notes }));
   }, []);
 
+  const [mobileDisplayMode, setMobileDisplayModeState] = useState<'pill' | 'edge-line'>('pill');
+
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem('bebetter_timer_edge_mode_v1');
+      if (saved === 'edge-line' || saved === 'pill') {
+        setMobileDisplayModeState(saved);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const setMobileDisplayMode = useCallback((next: 'pill' | 'edge-line') => {
+    setMobileDisplayModeState(next);
+    try {
+      window.sessionStorage.setItem('bebetter_timer_edge_mode_v1', next);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const isTimerExpanded = mobileDisplayMode === 'pill';
+
   return (
     <TimerContext.Provider
       value={{
@@ -303,6 +548,12 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
         displaySec,
         progressPct,
         isActive,
+        isModalOpen,
+        mobileDisplayMode,
+        isTimerExpanded,
+        setMobileDisplayMode,
+        openModal,
+        closeModal,
         startTimer,
         pauseTimer,
         resumeTimer,
@@ -311,6 +562,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
         discardTimer,
         setMode,
         setProject,
+        setLinkedGoal,
         setLinkedTask,
         setNotes,
       }}
